@@ -112,6 +112,7 @@ def cmd_stats(args):
 
     totals = collections.Counter()
     langs, frameworks, modules = collections.Counter(), collections.Counter(), collections.Counter()
+    kinds, projects, modes = collections.Counter(), collections.Counter(), collections.Counter()
     for rec in records:
         totals["days"] += 1
         for key in ("commits", "insertions", "deletions", "files"):
@@ -122,11 +123,27 @@ def cmd_stats(args):
             frameworks[name] += 1
         for name in rec.get("modules") or []:
             modules[name] += 1
+        # 办公模式：按文件类型和项目统计
+        for name, count in (rec.get("kinds") or {}).items():
+            kinds[name] += int(count or 0)
+        for name in rec.get("projects") or []:
+            projects[name] += 1
+        if rec.get("mode"):
+            modes[rec["mode"]] += 1
 
     print("区间: %s ~ %s（%d 个有记录的日子）"
           % (records[0]["date"], records[-1]["date"], totals["days"]))
-    print("提交 %d 次 | 文件 %d 个 | +%d / -%d"
-          % (totals["commits"], totals["files"], totals["insertions"], totals["deletions"]))
+    if modes:
+        print("模式: " + "、".join("%s %d 天" % (k, v) for k, v in modes.most_common()))
+    if totals["commits"] or totals["insertions"] or totals["deletions"]:
+        print("提交 %d 次 | 文件 %d 个 | +%d / -%d"
+              % (totals["commits"], totals["files"], totals["insertions"], totals["deletions"]))
+    elif totals["files"]:
+        print("涉及文件 %d 个" % totals["files"])
+    if kinds:
+        print("文件类型: " + "、".join("%s %d" % (k, v) for k, v in kinds.most_common(8)))
+    if projects:
+        print("高频项目: " + "、".join("%s(%d天)" % (k, v) for k, v in projects.most_common(8)))
     if langs:
         print("涉及语言: " + "、".join("%s(%d天)" % (k, v) for k, v in langs.most_common(8)))
     if frameworks:

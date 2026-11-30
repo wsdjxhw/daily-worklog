@@ -130,21 +130,26 @@ def load_allow(paths):
 
 
 def guess_evidence(report, data_dir):
-    """按报告文件名推断当天的 raw 证据"""
+    """按报告文件名推断当天的证据。
+
+    代码模式写 raw/<date>.json，办公模式写 raw/<date>.files.json，
+    同一天可能两种都有，所以这里返回列表，比对时合并。
+    """
+    if not data_dir:
+        return []
+    raw_dir = os.path.join(data_dir, "raw")
+    if not os.path.isdir(raw_dir):
+        return []
     name = os.path.splitext(os.path.basename(report))[0]
     m = re.match(r"(\d{4}-\d{2}-\d{2})", name)
-    if m and data_dir:
-        cand = os.path.join(data_dir, "raw", m.group(1) + ".json")
-        if os.path.isfile(cand):
-            return cand
-    if data_dir:
-        raw_dir = os.path.join(data_dir, "raw")
-        if os.path.isdir(raw_dir):
-            files = sorted(os.path.join(raw_dir, f) for f in os.listdir(raw_dir)
-                           if f.endswith(".json"))
-            if files:
-                return files[-1]
-    return None
+    if m:
+        hits = sorted(os.path.join(raw_dir, f) for f in os.listdir(raw_dir)
+                      if f.startswith(m.group(1)) and f.endswith(".json"))
+        if hits:
+            return hits
+    files = sorted(os.path.join(raw_dir, f) for f in os.listdir(raw_dir)
+                   if f.endswith(".json"))
+    return files[-1:] if files else []
 
 
 def default_data_dir():
@@ -185,11 +190,15 @@ def run(argv=None):
         text = f.read()
 
     data_dir = args.data_dir or default_data_dir()
-    evidence_path = args.evidence or guess_evidence(args.report, data_dir)
+    if args.evidence:
+        evidence_paths = [args.evidence]
+    else:
+        evidence_paths = guess_evidence(args.report, data_dir)
     evidence_text = ""
-    if evidence_path and os.path.isfile(evidence_path):
-        with open(evidence_path, encoding="utf-8") as f:
-            evidence_text = f.read()
+    for path in evidence_paths:
+        if path and os.path.isfile(path):
+            with open(path, encoding="utf-8") as f:
+                evidence_text += f.read() + "\n"
 
     allow = load_allow(args.allow)
     if data_dir:
@@ -204,7 +213,7 @@ def run(argv=None):
     result = {
         "version": VERSION,
         "report": os.path.abspath(args.report),
-        "evidence": os.path.abspath(evidence_path) if evidence_path else None,
+        "evidence": [os.path.abspath(p) for p in evidence_paths if p] or None,
         "evidence_found": bool(evidence_text),
         "checked_at": datetime.datetime.now().isoformat(timespec="seconds"),
         "suspects": [{"line": line, "token": mask(tok), "context": ctx}
