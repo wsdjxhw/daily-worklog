@@ -154,7 +154,7 @@ python ~/.workbuddy/skills/daily-worklog/scripts/collect.py --summary
 | `include_code` | `true` | 是否采集代码片段，`false` 等同 `--no-code` |
 | `max_added_lines_per_file` | `25` | 单文件最多取多少新增行 |
 | `max_files_with_code` | `12` | 最多多少个文件带代码片段 |
-| `max_patch_chars` | `24000` | 单日代码片段总量上限 |
+| `max_patch_chars` | `24000` | 单日代码片段总字符上限，严格截断（设成 1 就只有 1 个字符） |
 
 **为什么默认值这么小**：采集结果通常会被交给模型生成文字。默认只给「够判断改了什么」的最小量，而不是「尽量多给」。需要更多上下文时再手动调大。
 
@@ -239,17 +239,25 @@ python scripts/ledger.py check          # 检查历史遗留的重复日期
 
 `.env*`、密钥证书（`*.pem` / `*.key` / `*.p12` / `id_rsa*` / `*.jks`）、`secrets*` / `credentials*`、日志（`*.log`）、打包产物（`dist/`、`*.min.js`、`*.map`）、锁文件、测试夹具、`.npmrc` / `.netrc`
 
-**值会被替换成 `***REDACTED***` 的行**
+**值会被替换成 `***REDACTED***` 的行**（保留键名，代码结构仍可读）
 
-`password=` / `api_key=` / `token=` / `secret=` 这类赋值、`AKIA…`（AWS）、`ghp_…`（GitHub）、`sk-…`（OpenAI 风格）、`-----BEGIN PRIVATE KEY-----`、数据库连接串
+| 形态 | 例子 |
+|---|---|
+| 赋值 | `password = "…"`、`api_key: …`、`credential=…` |
+| JSON | `"token": "…"`、`"client_secret": "…"` |
+| 已知前缀 | `AKIA…` / `ASIA…`（AWS）、`ghp_…` / `github_pat_…`（GitHub）、`glpat-…`（GitLab）、`sk-…`、`xox…`（Slack）、`eyJ….….…`（JWT） |
+| 请求头 | `Authorization: Bearer …` |
+| 连接串 | `mysql://…`、`redis://…`、`jdbc:…` |
+| **私钥块** | `-----BEGIN … PRIVATE KEY-----` 到 `-----END … -----` 之间的 base64 正文**整段移除**，只留一行标记 |
 
-**量上限**：单文件 25 行、最多 12 个文件带代码、单日 24k 字符
+**量上限**：单文件 25 行、最多 12 个文件带代码、单日 24k 字符。字符上限是严格截断——最后一行装不下就按字符切开，`privacy.code_chars_total` 保证不会超过 `max_patch_chars`，哪怕你把它设成 1。
 
 被处理过的内容会记录在输出的 `privacy` 字段里，报告末尾也会声明：
 
 ```
 整段跳过：.env、dist/bundle.min.js
 密钥遮蔽：src/db.py
+字符截断：src/service.py
 ```
 
 ### 最保守的用法
@@ -265,8 +273,24 @@ python scripts/collect.py --no-code
 ### 你还需要自己注意
 
 - `raw/<日期>.json` 里存的是过滤后的证据，但仍然包含路径和部分代码。**不要整份贴给外部服务**，也不要放进同步盘
-- 别因为「已经脱敏了」就放松：脱敏是规则匹配，不可能覆盖所有敏感形态。真正的保密要求，用 `--no-code`
+- 别因为「已经脱敏了」就放松。这是**模式匹配**，能挡住的是常见凭据写法，挡不住业务逻辑本身、自研格式的密钥、加密后的载荷、把密钥拆开拼接的代码。真正的保密要求，用 `--no-code`
+- 报告的每一处结论都不该引用被遮蔽的内容。看见 `***REDACTED***` 就当那一行不存在
 - `.gitignore` 已默认排除 `config.json`、`repos.json`、`raw/`、`reports/`、`ledger.jsonl`
+
+---
+
+## 已知限制
+
+写在这里是为了不让使用者误判它的能力：
+
+| 限制 | 说明 |
+|---|---|
+| 脱敏是模式匹配 | 覆盖常见凭据写法，不覆盖业务逻辑、自研格式、拼接生成的密钥。**不是保密屏障** |
+| diff 只能证明「改了什么」 | 设计动机、业务效果、是否独立完成，代码都证明不了，工具会把这些留成问句给你 |
+| 未跟踪文件没有 diff | 只能报路径和修改时间，说不出文件内容 |
+| 字符截断会切掉上下文 | 触发 `code_truncated_files` 时只看到片段开头，别据此推断完整意图 |
+| 作者靠邮箱/姓名匹配 | 配漏了会退化成「全部提交」并告警，需要你补 `author_emails` |
+| 只读 git 历史 | 强制推送、rebase 掉的历史找不回来；当天被 squash 的提交只算一条 |
 
 ---
 

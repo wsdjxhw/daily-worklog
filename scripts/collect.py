@@ -23,7 +23,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 
 # ---------------------------------------------------------------- 常量
 
@@ -87,20 +87,48 @@ SENSITIVE_PATH_RES = [
     )
 ]
 
+SECRET_KEY_NAMES = (
+    r"api[_-]?key|apikey|secret|token|passwd|password|pwd|"
+    r"access[_-]?key|private[_-]?key|client[_-]?secret|session[_-]?key|"
+    r"auth[_-]?token|refresh[_-]?token|access[_-]?token|credential"
+)
+
+# key = value / key: value / "key": "value"
+# 旧规则要求 \b\s*[:=]，遇到 JSON 的 "token": "xxx" 会在键名后的引号处卡住，
+# 于是整类 JSON 凭据漏过。这里把两侧引号和分隔符都收进分组。
+SECRET_KV_RE = re.compile(
+    r"(?i)(?P<kq>['\"]?)\b(?P<key>" + SECRET_KEY_NAMES + r")\b(?P=kq)"
+    r"(?P<sp>\s*)(?P<sep>[:=])\s*(?P<vq>['\"]?)(?P<val>[^\s'\",}]{6,})(?P<close>['\"]?)"
+)
+
+
+def _mask_kv(m):
+    """只替换值，保留键名、空格和引号样式，让代码结构仍可读"""
+    vq = m.group("vq")
+    return "%s%s%s%s%s %s%s%s" % (
+        m.group("kq"), m.group("key"), m.group("kq"), m.group("sp"),
+        m.group("sep"), vq, REDACTED, vq or m.group("close"))
+
+
 SECRET_VALUE_RES = [
     re.compile(p) for p in (
-        r"(?i)\b(api[_-]?key|apikey|secret|token|passwd|password|pwd|access[_-]?key|"
-        r"private[_-]?key|client[_-]?secret|session[_-]?key)\b\s*[:=]\s*"
-        r"['\"]?[^\s'\",}]{6,}['\"]?",
+        r"(?i)\bauthorization\s*:\s*(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{6,}",
         r"\bAKIA[0-9A-Z]{16}\b",                      # AWS Access Key
+        r"\bASIA[0-9A-Z]{16}\b",                      # AWS 临时凭据
         r"\bgh[pousr]_[A-Za-z0-9]{20,}\b",            # GitHub token
-        r"\bsk-[A-Za-z0-9]{20,}\b",                   # OpenAI 风格
+        r"\bgithub_pat_[A-Za-z0-9_]{20,}\b",          # GitHub fine-grained PAT
+        r"\bsk-[A-Za-z0-9_-]{16,}\b",                 # OpenAI / Anthropic 风格
         r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b",          # Slack
-        r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+        r"\bglpat-[A-Za-z0-9_-]{16,}\b",              # GitLab PAT
+        r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",  # JWT
         r"(?i)\b(jdbc:[a-z]+|mysql|postgres(?:ql)?|mongodb(?:\+srv)?|redis|amqp)"
         r"://[^\s'\"]+",
     )
 ]
+# 私钥是跨行的：只有 BEGIN 行被替换，中间的 base64 正文仍会整段泄漏。
+# 单独用块级状态机处理，见 redact_lines()。
+PRIVATE_KEY_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+PRIVATE_KEY_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
 
 REDACTED = "***REDACTED***"
 
@@ -110,22 +138,68 @@ def is_sensitive_path(path):
 
 
 def redact_line(line):
-    out = line
+    out = SECRET_KV_RE.sub(_mask_kv, line)
     for pattern in SECRET_VALUE_RES:
         out = pattern.sub(REDACTED, out)
     return out
 
 
 def redact_lines(lines):
-    """过滤空行并遮蔽疑似密钥的值。返回 (保留行, 是否发生过遮蔽)"""
+    """过滤空行并遮蔽疑似密钥的值。返回 (保留行, 是否发生过遮蔽)
+
+    私钥是跨行结构，必须在行列表这一层处理：一旦遇到 BEGIN 行就进入块状态，
+    丢弃其中所有 base64 正文，直到 END 行；否则正文会整段进入采集结果。
+    """
     kept, masked = [], False
+    in_key_block = False
     for raw in lines:
+        if in_key_block:
+            masked = True
+            if PRIVATE_KEY_END_RE.search(raw):
+                in_key_block = False
+            continue
+        if PRIVATE_KEY_BEGIN_RE.search(raw):
+            masked = True
+            if PRIVATE_KEY_END_RE.search(raw):
+                kept.append(REDACTED + "  # 私钥整行已移除")
+            else:
+                in_key_block = True
+                kept.append(REDACTED + "  # 私钥块正文已整段移除")
+            continue
         cleaned = redact_line(raw)
         if cleaned != raw:
             masked = True
         if cleaned.strip():
             kept.append(cleaned)
     return kept, masked
+
+
+def limit_lines(lines, budget):
+    """按字符预算严格截断。返回 (保留行, 剩余预算, 是否被截断)
+
+    旧实现只在「开工前」判断预算是否大于 0，所以第一个文件无论多长都会整段放行。
+    这里改成逐行扣减，最后一行超出时直接切到剩余长度。
+    """
+    if budget <= 0:
+        return [], 0, bool(lines)
+    kept, used = [], 0
+    for line in lines:
+        remain = budget - used
+        if remain <= 0:
+            return kept, 0, True
+        if len(line) <= remain:
+            kept.append(line)
+            used += len(line)
+        else:
+            piece = line[:remain]
+            # 切口正好落在 ***REDACTED*** 中间时整段丢掉，避免输出半截标记
+            at = line.rfind(REDACTED)
+            if 0 <= at < remain < at + len(REDACTED):
+                piece = line[:at]
+            if piece:
+                kept.append(piece)
+            return kept, 0, True
+    return kept, budget - used, False
 
 
 FRAMEWORK_KEYS = {
@@ -513,7 +587,7 @@ def collect_repo(repo, cfg, since, until, matcher, include_code=True):
     max_code_files = int(cfg.get("max_files_with_code", 12))
 
     code_kept_files = 0
-    redacted_paths, masked_files = [], []
+    redacted_paths, masked_files, truncated_files = [], [], []
 
     for c in matched[:max_detail]:
         stats = parse_numstat(run_git(repo, ["show", "--numstat", "--format=",
@@ -538,17 +612,22 @@ def collect_repo(repo, cfg, since, until, matcher, include_code=True):
             elif code_kept_files >= max_code_files or patch_budget <= 0:
                 omitted = "budget"
             else:
-                kept, masked = redact_lines(added.get(path, [])[:max_lines])
-                patch_budget -= sum(len(x) for x in kept)
+                cand, masked = redact_lines(added.get(path, [])[:max_lines])
+                kept, patch_budget, truncated = limit_lines(cand, patch_budget)
                 if kept:
                     code_kept_files += 1
                 if masked:
                     masked_files.append(path)
+                if truncated:
+                    # 不往行尾拼说明文字，否则总字符数会再次超出预算
+                    truncated_files.append(path)
                 lines = kept
             entry = {"path": path, "status": statuses.get(path, "修改"),
                      "insertions": ins, "deletions": dele, "added_lines": lines}
             if omitted:
                 entry["code_omitted"] = omitted
+            if path in truncated_files:
+                entry["code_truncated"] = True
             changes.append(entry)
 
         c["stats"] = {
@@ -562,6 +641,7 @@ def collect_repo(repo, cfg, since, until, matcher, include_code=True):
 
     info["redacted_paths"] = redacted_paths
     info["masked_files"] = masked_files
+    info["truncated_files"] = truncated_files
 
     if info["commits"]:
         info["first_commit_at"] = info["commits"][-1]["time"]
@@ -591,12 +671,16 @@ def collect_repo(repo, cfg, since, until, matcher, include_code=True):
             except OSError:
                 pass
             snapshot.append({"code": line[:2].strip(), "path": rel,
-                             "mtime": mtime, "modified_today": today})
+                             "mtime": mtime, "modified_today": today,
+                             # 未跟踪文件没有 diff 可比，无法据此说明「改了什么」
+                             "untracked": line[:2].strip() == "??",
+                             "has_diff": line[:2].strip() not in ("??",)})
         info["uncommitted"]["files"] = snapshot[:80]
     info["uncommitted"]["is_snapshot"] = True
     info["uncommitted"]["note"] = (
         "这是采集时刻的工作区状态，不代表都在今天发生；只有 modified_today 为 true "
-        "的文件才较可能是今天的改动，仍需本人确认"
+        "的文件才较可能是今天的改动，仍需本人确认。untracked 为 true 的文件没有 diff，"
+        "不能据此描述其内容"
     )
     parts = []
     for args in (["diff", "--stat"], ["diff", "--cached", "--stat"]):
@@ -762,6 +846,10 @@ def main():
     agg = aggregate(infos, cfg)
     redacted = sorted({p for i in infos for p in i.get("redacted_paths", [])})
     masked = sorted({p for i in infos for p in i.get("masked_files", [])})
+    truncated = sorted({p for i in infos for p in i.get("truncated_files", [])})
+    code_chars = sum(len(line)
+                     for i in infos for c in i.get("commits", [])
+                     for ch in c.get("changes", []) for line in ch.get("added_lines", []))
     payload = {
         "version": VERSION,
         "date": day.isoformat(),
@@ -778,6 +866,8 @@ def main():
             "code_included": include_code,
             "code_omitted_files": redacted,
             "secret_masked_files": masked,
+            "code_truncated_files": truncated,
+            "code_chars_total": code_chars,
             "limits": {
                 "max_added_lines_per_file": cfg.get("max_added_lines_per_file", 25),
                 "max_files_with_code": cfg.get("max_files_with_code", 12),
@@ -787,6 +877,11 @@ def main():
         "notes": notes,
         "warnings": warnings,
     }
+    limit = int(cfg.get("max_patch_chars", 24000))
+    if include_code and code_chars > limit:
+        # 自检：任何后续改动再次绕过预算，这里会立刻暴露，而不是静默超量
+        warnings.append("内部错误：代码字符数 %d 超过上限 %d，请检查 limit_lines 的调用"
+                        % (code_chars, limit))
 
     if args.save:
         raw_dir = os.path.join(data_dir, "raw")

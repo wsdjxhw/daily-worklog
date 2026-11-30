@@ -27,8 +27,16 @@ description: 根据当天 git 提交生成工作日报草稿、简历候选素�
 **默认已生效的保护**
 
 - 整段不输出代码的文件：`.env*`、密钥证书（`*.pem`/`*.key`/`*.p12`/`id_rsa*`）、`secrets*`/`credentials*`、日志（`*.log`）、打包产物（`dist/`、`*.min.js`、`*.map`）、锁文件、测试夹具
-- 疑似密钥值替换为 `***REDACTED***`：`password=`、`api_key=`、`token=`、`AKIA…`、`ghp_…`、`sk-…`、`-----BEGIN PRIVATE KEY-----`、数据库连接串
-- 量上限：单文件 25 行、最多 12 个文件带代码、单日 24k 字符
+- 疑似密钥值替换为 `***REDACTED***`（保留键名，便于看懂代码结构）：
+  - 赋值与 JSON 两种写法：`password = "…"`、`"token": "…"`、`api_key: …`、`credential=…`
+  - 已知前缀：`AKIA…`、`ghp_…`、`glpat-…`、`sk-…`、`xox…`、JWT（`eyJ….….…`）、数据库连接串
+  - `Authorization: Bearer …` 整段
+  - **私钥按块处理**：`-----BEGIN … PRIVATE KEY-----` 到 `-----END … -----` 之间的 base64 正文整段移除，只留一行标记
+- 量上限：单文件 25 行、最多 12 个文件带代码、单日 24k 字符。字符上限是**严格截断**：超出预算时最后一行会按字符切开，`privacy.code_chars_total` 保证不超过 `max_patch_chars`
+
+**脱敏只是尽力而为，不是保密屏障**
+
+规则匹配挡得住常见凭据形态，挡不住业务逻辑本身、自研格式的密钥、加密后的载荷。真正的保密要求一律用 `--no-code`，不要在报告里暗示「已脱敏所以可以放心」。
 
 **下列情况用 `--no-code`**
 
@@ -45,8 +53,12 @@ description: 根据当天 git 提交生成工作日报草稿、简历候选素�
 ```json
 "privacy": {"code_included": true,
             "code_omitted_files": [".env", "dist/bundle.min.js"],
-            "secret_masked_files": ["src/db.py"]}
+            "secret_masked_files": ["src/db.py"],
+            "code_truncated_files": ["src/service.py"],
+            "code_chars_total": 5718}
 ```
+
+`code_truncated_files` 非空表示有文件被字符上限切开，只能看到片段开头，**不要据此推断文件的完整意图**；`code_chars_total` 与 `max_patch_chars` 应满足前者 ≤ 后者。
 
 **禁止事项**
 
@@ -89,7 +101,7 @@ python "<skill_dir>/scripts/collect.py" --summary --save
 | 提交时间、条数、hash、作者 | `commits[].time/hash/short/author` |
 | 文件路径、新增/修改/删除、增删行数 | `changes[].path/status/insertions/deletions` |
 | 从新增代码能直接读出的事实 | `changes[].added_lines`：类名、函数名、接口路径、依赖名、调用了哪个方法 |
-| 工作区变动 | 仅当 `modified_today` 为 true，可说「今天动过这个文件」，且必须标注是采集时刻的快照 |
+| 工作区变动 | 仅当 `modified_today` 为 true，可说「今天动过这个文件」，且必须标注是采集时刻的快照；`untracked` 为 true 的文件**没有 diff**，只能提路径，不能描述内容 |
 
 ### C 级：必须本人确认，未确认一律写成问句
 
