@@ -4,6 +4,8 @@ repos.json
 raw/
 reports/
 ledger.jsonl
+guard-allow.txt
+*.guarded.md
 
 # Python
 __pycache__/
