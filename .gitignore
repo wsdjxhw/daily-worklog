@@ -1,0 +1,20 @@
+# 本地数据，不应入库
+config.json
+repos.json
+raw/
+reports/
+ledger.jsonl
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
