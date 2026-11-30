@@ -65,6 +65,69 @@ MANIFEST_HINTS = {
 # 这些扩展名属于配置/文档，不计入「语言」统计，避免 package.json 被算成 JSON 语言
 NON_LANG_EXT = {".json", ".yml", ".yaml", ".toml", ".xml", ".md"}
 
+# ---------------------------------------------------------------- 脱敏
+# 采集结果会被交给模型生成日报。默认只保留经过筛选的少量代码片段，
+# 并且命中下列规则的文件/内容一律不进入输出，从源头降低泄漏面。
+
+import re  # noqa: E402  (放在此处便于与脱敏规则就近阅读)
+
+SENSITIVE_PATH_RES = [
+    re.compile(p, re.IGNORECASE) for p in (
+        r"(^|/)\.env(\..*)?$",                       # .env / .env.local
+        r"(^|/)(secrets?|credentials?|private)(\.|/|$)",
+        r"\.(pem|key|p12|pfx|jks|keystore|asc|gpg|ppk)$",
+        r"(^|/)id_(rsa|dsa|ecdsa|ed25519)",
+        r"(^|/)\.(npmrc|pypirc|netrc|git-credentials)$",
+        r"(^|/)(node_modules|dist|build|target|vendor|coverage|\.next)/",
+        r"\.min\.(js|css)$",
+        r"\.(snap|map|lock)$",
+        r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|Cargo\.lock)$",
+        r"(^|/)(test|tests|spec|__tests__)/(fixtures|mocks|data)/",
+        r"\.(log|logs|tmp|bak|sqlite|db)$",
+    )
+]
+
+SECRET_VALUE_RES = [
+    re.compile(p) for p in (
+        r"(?i)\b(api[_-]?key|apikey|secret|token|passwd|password|pwd|access[_-]?key|"
+        r"private[_-]?key|client[_-]?secret|session[_-]?key)\b\s*[:=]\s*"
+        r"['\"]?[^\s'\",}]{6,}['\"]?",
+        r"\bAKIA[0-9A-Z]{16}\b",                      # AWS Access Key
+        r"\bgh[pousr]_[A-Za-z0-9]{20,}\b",            # GitHub token
+        r"\bsk-[A-Za-z0-9]{20,}\b",                   # OpenAI 风格
+        r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b",          # Slack
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+        r"(?i)\b(jdbc:[a-z]+|mysql|postgres(?:ql)?|mongodb(?:\+srv)?|redis|amqp)"
+        r"://[^\s'\"]+",
+    )
+]
+
+REDACTED = "***REDACTED***"
+
+
+def is_sensitive_path(path):
+    return any(p.search(path) for p in SENSITIVE_PATH_RES)
+
+
+def redact_line(line):
+    out = line
+    for pattern in SECRET_VALUE_RES:
+        out = pattern.sub(REDACTED, out)
+    return out
+
+
+def redact_lines(lines):
+    """过滤空行并遮蔽疑似密钥的值。返回 (保留行, 是否发生过遮蔽)"""
+    kept, masked = [], False
+    for raw in lines:
+        cleaned = redact_line(raw)
+        if cleaned != raw:
+            masked = True
+        if cleaned.strip():
+            kept.append(cleaned)
+    return kept, masked
+
+
 FRAMEWORK_KEYS = {
     "react": "React", "vue": "Vue", "next": "Next.js", "nuxt": "Nuxt",
     "express": "Express", "koa": "Koa", "nestjs": "NestJS", "@nestjs/core": "NestJS",
@@ -86,9 +149,13 @@ DEFAULT_CONFIG = {
     "max_depth": 3,
     "scan_budget_seconds": 8,
     "day_start_hour": 4,
-    "max_added_lines_per_file": 60,
+    # 默认只保留少量经过脱敏的代码片段：采集结果通常会被交给模型总结，
+    # 默认值是「够用来判断改了什么」的最小量，而不是「尽量多给」。
+    "include_code": True,
+    "max_added_lines_per_file": 25,
+    "max_files_with_code": 12,
+    "max_patch_chars": 24000,
     "max_commits_detail": 40,
-    "max_patch_chars": 150000,
 }
 
 
@@ -394,7 +461,7 @@ def build_matcher(cfg):
     return match
 
 
-def collect_repo(repo, cfg, since, until, matcher):
+def collect_repo(repo, cfg, since, until, matcher, include_code=True):
     info = {
         "path": repo, "name": os.path.basename(repo.rstrip("\\/")) or repo,
         "branch": None, "commits": [], "uncommitted": {"files": [], "diff_stat": ""},
@@ -440,9 +507,13 @@ def collect_repo(repo, cfg, since, until, matcher):
         info["authors_seen_today"] = sorted({"%s <%s>" % (c["author"], c["email"]) for c in parsed})
         matched = parsed  # 宁可多不少，靠上层提示用户修正配置
 
-    patch_budget = int(cfg.get("max_patch_chars", 150000))
-    max_lines = int(cfg.get("max_added_lines_per_file", 60))
+    patch_budget = int(cfg.get("max_patch_chars", 24000))
+    max_lines = int(cfg.get("max_added_lines_per_file", 25))
     max_detail = int(cfg.get("max_commits_detail", 40))
+    max_code_files = int(cfg.get("max_files_with_code", 12))
+
+    code_kept_files = 0
+    redacted_paths, masked_files = [], []
 
     for c in matched[:max_detail]:
         stats = parse_numstat(run_git(repo, ["show", "--numstat", "--format=",
@@ -450,7 +521,7 @@ def collect_repo(repo, cfg, since, until, matcher):
         statuses = parse_name_status(run_git(repo, ["show", "--name-status", "--format=",
                                                     "--no-renames", c["hash"]])[0])
         patch = ""
-        if patch_budget > 0:
+        if include_code and patch_budget > 0:
             patch, _ = run_git(repo, ["show", "--format=", "-U0", "--no-renames", c["hash"]])
             patch = patch or ""
         added = parse_added_lines(patch)
@@ -458,10 +529,27 @@ def collect_repo(repo, cfg, since, until, matcher):
         changes = []
         for path in sorted(set(stats) | set(statuses)):
             ins, dele = stats.get(path, (0, 0))
-            lines = added.get(path, [])[:max_lines]
-            patch_budget -= sum(len(x) for x in lines)
-            changes.append({"path": path, "status": statuses.get(path, "修改"),
-                            "insertions": ins, "deletions": dele, "added_lines": lines})
+            lines, omitted = [], None
+            if not include_code:
+                omitted = "code-disabled"
+            elif is_sensitive_path(path):
+                omitted = "sensitive-path"
+                redacted_paths.append(path)
+            elif code_kept_files >= max_code_files or patch_budget <= 0:
+                omitted = "budget"
+            else:
+                kept, masked = redact_lines(added.get(path, [])[:max_lines])
+                patch_budget -= sum(len(x) for x in kept)
+                if kept:
+                    code_kept_files += 1
+                if masked:
+                    masked_files.append(path)
+                lines = kept
+            entry = {"path": path, "status": statuses.get(path, "修改"),
+                     "insertions": ins, "deletions": dele, "added_lines": lines}
+            if omitted:
+                entry["code_omitted"] = omitted
+            changes.append(entry)
 
         c["stats"] = {
             "files": len(changes),
@@ -472,6 +560,9 @@ def collect_repo(repo, cfg, since, until, matcher):
         c["changes"] = changes
         info["commits"].append(c)
 
+    info["redacted_paths"] = redacted_paths
+    info["masked_files"] = masked_files
+
     if info["commits"]:
         info["first_commit_at"] = info["commits"][-1]["time"]
         info["last_commit_at"] = info["commits"][0]["time"]
@@ -481,13 +572,32 @@ def collect_repo(repo, cfg, since, until, matcher):
         if seen:
             info["authors_seen_today"] = sorted({x.strip() for x in seen.splitlines() if x.strip()})
 
+    # 工作区快照：这些改动未必是「今天做的」，可能是几天前遗留或他人的改动，
+    # 因此额外记录文件 mtime，由上层判断能不能算进「今日进行中」。
     status, _ = run_git(repo, ["status", "--porcelain=v1", "-uall"])
+    snapshot = []
     if status:
+        target_day = since.date()
         for line in status.splitlines():
-            if len(line) > 3:
-                info["uncommitted"]["files"].append(
-                    {"code": line[:2].strip(), "path": line[3:].strip().strip('"')})
-        info["uncommitted"]["files"] = info["uncommitted"]["files"][:80]
+            if len(line) <= 3:
+                continue
+            rel = line[3:].strip().strip('"')
+            full = os.path.join(repo, rel)
+            mtime, today = None, None
+            try:
+                stamp = os.path.getmtime(full)
+                mtime = datetime.datetime.fromtimestamp(stamp).isoformat(timespec="seconds")
+                today = datetime.date.fromtimestamp(stamp) == target_day
+            except OSError:
+                pass
+            snapshot.append({"code": line[:2].strip(), "path": rel,
+                             "mtime": mtime, "modified_today": today})
+        info["uncommitted"]["files"] = snapshot[:80]
+    info["uncommitted"]["is_snapshot"] = True
+    info["uncommitted"]["note"] = (
+        "这是采集时刻的工作区状态，不代表都在今天发生；只有 modified_today 为 true "
+        "的文件才较可能是今天的改动，仍需本人确认"
+    )
     parts = []
     for args in (["diff", "--stat"], ["diff", "--cached", "--stat"]):
         out, _ = run_git(repo, args)
@@ -561,9 +671,17 @@ def render_summary(payload):
                          % (c["short"], c["subject"], st["insertions"],
                             st["deletions"], st["files"]))
         if repo["uncommitted"]["files"]:
-            lines.append("  未提交: " + ", ".join(x["path"] for x in repo["uncommitted"]["files"][:5]))
+            files = repo["uncommitted"]["files"]
+            today_n = len([f for f in files if f.get("modified_today")])
+            lines.append("  工作区快照（非今日产出）: %d 个文件，其中 %d 个今天有改动"
+                         % (len(files), today_n))
         if repo["unpushed"]:
             lines.append("  未推送: %d 个提交" % len(repo["unpushed"]))
+    if payload.get("privacy", {}).get("code_omitted_files"):
+        lines.append("")
+        lines.append("[脱敏] %d 个文件未输出代码片段: %s"
+                     % (len(payload["privacy"]["code_omitted_files"]),
+                        ", ".join(payload["privacy"]["code_omitted_files"][:5])))
     if payload["warnings"]:
         lines.append("")
         for w in payload["warnings"]:
@@ -582,6 +700,8 @@ def main():
     ap.add_argument("--rescan", action="store_true", help="忽略注册表重新扫描")
     ap.add_argument("--save", action="store_true", help="把原始证据写入 raw/")
     ap.add_argument("--summary", action="store_true", help="打印可读摘要而非 JSON")
+    ap.add_argument("--no-code", action="store_true",
+                    help="完全不输出代码片段，只保留提交摘要与文件路径（最保守）")
     ap.add_argument("--repo", action="append", help="指定仓库，可重复")
     ap.add_argument("--data-dir", help="数据目录，默认取平台标准位置")
     ap.add_argument("--version", action="version", version=VERSION)
@@ -629,7 +749,8 @@ def main():
     if matcher is None:
         warnings.append("未配置 author_emails / author_names，将汇总当天所有作者的提交")
 
-    infos = [collect_repo(p, cfg, since, until, matcher) for p in repos]
+    include_code = bool(cfg.get("include_code", True)) and not args.no_code
+    infos = [collect_repo(p, cfg, since, until, matcher, include_code) for p in repos]
     for info in infos:
         if info["error"] and info["error"] != "不是 git 仓库":
             warnings.append("%s: %s" % (info["name"], info["error"]))
@@ -639,6 +760,8 @@ def main():
                 % (info["name"], ", ".join(info["authors_seen_today"][:5])))
 
     agg = aggregate(infos, cfg)
+    redacted = sorted({p for i in infos for p in i.get("redacted_paths", [])})
+    masked = sorted({p for i in infos for p in i.get("masked_files", [])})
     payload = {
         "version": VERSION,
         "date": day.isoformat(),
@@ -651,6 +774,16 @@ def main():
         "totals": agg["totals"],
         "tech_stack": agg["tech_stack"],
         "modules": agg["modules"],
+        "privacy": {
+            "code_included": include_code,
+            "code_omitted_files": redacted,
+            "secret_masked_files": masked,
+            "limits": {
+                "max_added_lines_per_file": cfg.get("max_added_lines_per_file", 25),
+                "max_files_with_code": cfg.get("max_files_with_code", 12),
+                "max_patch_chars": cfg.get("max_patch_chars", 24000),
+            },
+        },
         "notes": notes,
         "warnings": warnings,
     }
