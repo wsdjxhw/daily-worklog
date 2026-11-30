@@ -147,6 +147,24 @@ def guess_evidence(report, data_dir):
     return None
 
 
+def default_data_dir():
+    """和采集器保持同一套数据目录规则，避免两边算出不同路径"""
+    env = os.environ.get("DAILY_WORKLOG_HOME")
+    if env:
+        return os.path.abspath(os.path.expanduser(env))
+    home = os.path.expanduser("~")
+    workbuddy = os.path.join(home, ".workbuddy")
+    if os.path.isdir(workbuddy):
+        return os.path.join(workbuddy, "daily-worklog")
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA") or os.path.join(home, "AppData", "Roaming")
+    elif sys.platform == "darwin":
+        base = os.path.join(home, "Library", "Application Support")
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+    return os.path.join(base, "daily-worklog")
+
+
 def run(argv=None):
     ap = argparse.ArgumentParser(description="报告出口校验：拦截证据之外的长随机串")
     ap.add_argument("--report", required=True, help="待校验的报告文件")
@@ -166,7 +184,7 @@ def run(argv=None):
     with open(args.report, encoding="utf-8") as f:
         text = f.read()
 
-    data_dir = args.data_dir or os.environ.get("DAILY_WORKLOG_HOME")
+    data_dir = args.data_dir or default_data_dir()
     evidence_path = args.evidence or guess_evidence(args.report, data_dir)
     evidence_text = ""
     if evidence_path and os.path.isfile(evidence_path):
