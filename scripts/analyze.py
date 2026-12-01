@@ -1,20 +1,32 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""静态分析层：把 diff 变成能支撑判断的事实。
+"""静态分析层：为每日 review 准备素材，而不是替 review 下结论。
 
 分工说明
 --------
 collect.py  负责「发生了什么」——提交、文件、增删行数。
-analyze.py  负责「这意味着什么」——变更性质、影响面、风险点、怎么验证。
+analyze.py  负责「按什么顺序看、看哪里、看完能主张什么」。
+SKILL.md    负责「怎么判断」——把线索判成问题、需确认，或放行。
 
-它只做机械可推导的事：
-  - 从 diff 里抽出新增/移除的类与函数，识别签名变更
-  - 用 git grep 查这些符号在仓库里还有多少调用点，哪些文件今天没跟着改
-  - 按路径与改动形状判定变更性质（新增能力 / 缺陷修复 / 重构 / 测试 / 配置）
-  - 打风险标记（改签名但调用点没跟上、删了异常处理、加调试输出、改表结构…）
-  - 从工程文件里推断验证命令
+为什么不再输出「风险」
+----------------------
+早期版本直接把规则命中（删了 try/catch、改了签名、动了迁移脚本）写成
+`risks[].level = high`，报告里就成了「存在高危风险」。这是把**线索**当
+**结论**用：命中规则只说明「这里值得看一眼」，说明不了「这里有问题」。
 
-它不判断代码对不对。正确性只有跑起来才知道，这里最多给出「该跑什么」。
+所以现在输出的是 `signals`：
+  - `priority`  审查优先级，不是严重程度。high 只表示「先看这条」
+  - `shows`     这条线索能证明什么
+  - `not_shows` 它证明不了什么（必须写，防止下游脑补）
+  - `check`     怎么花一分钟核实
+  - `is_finding` 恒为 false —— signal 永远不是 finding，finding 必须由人补上判断
+
+另外三项是原有字段撑不起来的：
+  - `coverage` 审到了什么、哪里是盲区（截断、无 diff、grep 超预算）
+  - `themes`   跨 commit 的机械聚类，供日报归纳主线，而不是逐条列文件
+  - `verify`   验证命令 + 执行状态。默认 `not_run`，脚本不执行任何测试
+
+它仍然不判断代码对不对。正确性只有跑起来才知道。
 输出里不含代码文本，只有标识符、路径、计数与命令。
 """
 
@@ -27,7 +39,7 @@ import re
 import subprocess
 import sys
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 MAX_SYMBOLS_PER_COMMIT = 8       # 每个提交最多查几个符号的调用点
 GREP_BUDGET_SECONDS = 25.0       # 整轮调用的总耗时上限
@@ -262,10 +274,16 @@ RE_DECL_CONTEXT = re.compile(
 
 
 def parse_diff(patch):
-    """解析 -U0 patch → {path: {status, added[], removed[], contexts[]}}"""
+    """解析 -U0 patch → {path: {status, added[], added_at[], removed[], removed_at[], contexts[]}}
+
+    added_at / removed_at 与 added / removed 等长，存的是文件内的行号，
+    这样线索能给到「哪个文件第几行」，而不是只报文件名。
+    """
     files = {}
     cur = None
     old_path = None
+    new_lineno = 0
+    old_lineno = 0
     # new file mode / deleted file mode 出现在 ---/+++ 之前，这时还没有文件句柄，
     # 必须先把状态挂起，等拿到路径再落上去，否则「新增文件」永远判不出来
     pending = None
@@ -290,7 +308,8 @@ def parse_diff(patch):
             p = line[4:].strip()
             path = old_path if p == "/dev/null" else re.sub(r"^b/", "", p)
             if path:
-                cur = files.setdefault(path, {"added": [], "removed": [],
+                cur = files.setdefault(path, {"added": [], "added_at": [],
+                                              "removed": [], "removed_at": [],
                                               "contexts": [], "status": "修改"})
                 if pending:
                     cur["status"] = pending
@@ -298,6 +317,9 @@ def parse_diff(patch):
         if line.startswith("@@"):
             if cur is None:
                 continue
+            hm = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
+            if hm:
+                old_lineno, new_lineno = int(hm.group(1)), int(hm.group(2))
             m = re.match(r"@@ [^@]* @@\s*(.*)$", line)
             ctx = (m.group(1) if m else "").strip()
             # git 的 hunk 上下文取的是「最近一行看起来像声明的东西」，
@@ -309,8 +331,15 @@ def parse_diff(patch):
             continue
         if line.startswith("+") and not line.startswith("+++"):
             cur["added"].append(line[1:])
+            cur["added_at"].append(new_lineno)
+            new_lineno += 1
         elif line.startswith("-") and not line.startswith("---"):
             cur["removed"].append(line[1:])
+            cur["removed_at"].append(old_lineno)
+            old_lineno += 1
+        elif line.startswith(" "):
+            new_lineno += 1
+            old_lineno += 1
     return files
 
 
@@ -392,24 +421,110 @@ def detect_verify(repo):
     return cmds[:2]
 
 
-# ---------------------------------------------------------------- 风险标记
+# ---------------------------------------------------------------- 审查线索
 
-RISK_RULES = [
-    # (code, 等级, 触发函数)
-    ("removed_error_handling", "high", None),
-    ("signature_changed_callers_not_updated", "high", None),
-    ("schema_changed", "high", None),
-    ("auth_changed", "medium", None),
-    ("dependency_changed", "medium", None),
-    ("no_test_touched", "medium", None),
-    ("debug_output_left", "medium", None),
-    ("commented_out_code", "low", None),
-    ("todo_added", "low", None),
-    ("hardcoded_endpoint", "low", None),
-    ("net_deletion", "low", None),
-    ("large_single_file", "low", None),
-    ("many_files", "low", None),
-]
+# 每条线索都带「能证明什么 / 证明不了什么 / 怎么核实」。
+# priority 是**审查顺序**，不是严重程度：high 只表示先看这条。
+# 报告里把 priority 写成「高危」就是误用，SKILL.md 有对应的禁用表述。
+SIGNAL_SPECS = {
+    "signature_changed_callers_not_updated": {
+        "title": "签名变更后仍有调用点未跟改",
+        "priority": "high",
+        "shows": "被改符号的参数列表发生了变化；仓库里还有其他文件调用它，"
+                 "而这些文件不在本次提交里",
+        "not_shows": "这些调用点是否真的会失败。静态类型语言通常在编译期就报错，"
+                     "动态类型语言要运行到那一行才暴露；重载、默认值、可变参数"
+                     "也可能把它兜住",
+        "check": "编译或跑一次最小用例；或打开列出的文件核对调用处的实参个数",
+    },
+    "removed_error_handling": {
+        "title": "删除了含异常/空值判断的行",
+        "priority": "high",
+        "shows": "被删除的行里出现 catch / except / null 判断 / guard 之类结构",
+        "not_shows": "错误处理是否变弱。可能收敛到上层统一拦截（全局异常处理器、"
+                     "框架中间件），也可能这段分支本来就走不到",
+        "check": "往调用链上层找一层，看有没有统一处理；找不到就问作者",
+    },
+    "schema_changed": {
+        "title": "改动了表结构 / 迁移脚本",
+        "priority": "high",
+        "shows": "本次提交涉及 SQL 或迁移目录下的文件",
+        "not_shows": "是否需要回滚脚本、是否兼容存量数据、上线窗口怎么排。"
+                     "这些都在 diff 之外",
+        "check": "确认有没有对应的 down 迁移；确认新增列是否允许 NULL 或带默认值",
+    },
+    "auth_changed": {
+        "title": "改动涉及鉴权 / 权限路径",
+        "priority": "medium",
+        "shows": "改动文件路径命中 auth / security / permission / session 一类命名",
+        "not_shows": "权限是放宽了还是收紧了、越权场景有没有覆盖",
+        "check": "对比改动前后的判断条件；跑权限相关的已有用例",
+    },
+    "dependency_changed": {
+        "title": "依赖清单变动",
+        "priority": "medium",
+        "shows": "package.json / pom.xml / requirements 一类文件被改动",
+        "not_shows": "是否引入已知漏洞、是否和现有版本冲突、锁文件是否同步更新",
+        "check": "确认锁文件有没有一起改；跑一次完整构建",
+    },
+    "no_test_touched": {
+        "title": "本次提交没有测试文件变动",
+        "priority": "low",
+        "shows": "本次提交的文件列表里没有测试路径",
+        "not_shows": "是否缺少测试覆盖。可能已有用例覆盖了这个行为，"
+                     "也可能这个仓库根本没有测试体系",
+        "check": "在测试目录里搜一下相关符号，有命中就不算缺口",
+    },
+    "debug_output_left": {
+        "title": "新增行里出现调试输出",
+        "priority": "medium",
+        "shows": "新增行含 print / console.log / System.out 一类输出调用",
+        "not_shows": "是不是忘了删。CLI 工具、脚本、批处理任务本来就用标准输出交互",
+        "check": "看输出内容是不是临时变量或中文调试语；看同文件原本有没有日志调用",
+    },
+    "commented_out_code": {
+        "title": "新增了疑似注释掉的代码",
+        "priority": "low",
+        "shows": "新增行以注释符开头且带语句结构（分号、括号、赋值）",
+        "not_shows": "是否该删。可能是留作切换开关，也可能是忘了清理",
+        "check": "看这段代码有没有对应的 TODO；问作者是否还要用",
+    },
+    "todo_added": {
+        "title": "新增 TODO / FIXME 注释",
+        "priority": "low",
+        "shows": "新增行含 TODO / FIXME / HACK / 临时 一类标记",
+        "not_shows": "是否是本次留下的技术债，也可能只是标注了既有问题",
+        "check": "看注释指向的问题是否已在本提交里处理",
+    },
+    "hardcoded_endpoint": {
+        "title": "新增硬编码地址或绝对路径",
+        "priority": "low",
+        "shows": "新增行里有非 localhost 的 URL、IP 或本机绝对路径",
+        "not_shows": "是否是问题。测试夹具、示例代码、默认配置里出现地址是正常的",
+        "check": "看这段代码是否会在生产路径上执行；确认有没有配置项可替代",
+    },
+    "net_deletion": {
+        "title": "改动以删除为主",
+        "priority": "low",
+        "shows": "删除行数明显多于新增行数",
+        "not_shows": "删掉的是死代码、重复实现，还是整块功能",
+        "check": "看被删符号还有没有引用；确认对应功能是否另有实现",
+    },
+    "large_single_file": {
+        "title": "单文件改动量偏大",
+        "priority": "low",
+        "shows": "某一个文件的增删行数合计超过 400",
+        "not_shows": "改动质量。大改动可能是合理的重构，也可能夹带了无关修改",
+        "check": "看是否混入了格式化、重排、无关文件的改动",
+    },
+    "many_files": {
+        "title": "单个提交涉及文件较多",
+        "priority": "low",
+        "shows": "一个提交改了超过 15 个文件",
+        "not_shows": "提交粒度是否合理。跨模块的机械改名也会命中这条",
+        "check": "看这些文件是否属于同一件事；不相关的话建议拆分提交",
+    },
+}
 
 RE_ERROR_HANDLING_REMOVE = re.compile(
     r"\b(catch\s*\(|except\b|rescue\b|recover\(\)|finally\s*{|throw\s+new"
@@ -447,89 +562,305 @@ def is_cli_entry(repo, path):
     return "__main__" in head or "argparse" in head
 
 
-def collect_risks(commit_files, kinds, signature_changes, callers_not_updated,
-                  total_ins, total_del, repo, has_tests=True):
-    risks = []
+def make_signal(code, detail, locations=None):
+    """线索统一结构。is_finding 恒为 False：线索不是结论。"""
+    spec = SIGNAL_SPECS.get(code, {})
+    locs = []
+    for item in locations or []:
+        p = item[0] if isinstance(item, (tuple, list)) else item
+        ln = item[1] if isinstance(item, (tuple, list)) and len(item) > 1 else None
+        loc = {"file": p}
+        if ln:
+            loc["line"] = ln
+        if loc not in locs:
+            locs.append(loc)
+        if len(locs) >= 4:
+            break
+    return {
+        "code": code,
+        "title": spec.get("title", code),
+        "priority": spec.get("priority", "low"),
+        "detail": detail,
+        "locations": locs,
+        "shows": spec.get("shows", ""),
+        "not_shows": spec.get("not_shows", ""),
+        "check": spec.get("check", ""),
+        "is_finding": False,
+    }
+
+
+def collect_signals(commit_files, kinds, signature_changes, callers_not_updated,
+                    total_ins, total_del, repo, has_tests=True):
+    """把 diff 形状翻译成待审查的线索。这里只标「值得看什么」，不标「有什么问题」。"""
+    signals = []
     paths = list(commit_files.keys())
     kind_set = set(kinds.values())
     scan_kinds = {"source", "test", "schema", "auth", "other"}
 
     if "source" in kind_set and "test" not in kind_set and has_tests is not False:
-        risks.append({"code": "no_test_touched", "level": "medium",
-                      "detail": "改了 %d 个源码文件，本提交没有测试文件变动"
-                                % len([p for p in paths if kinds[p] == "source"])})
+        src = [p for p in paths if kinds[p] == "source"]
+        signals.append(make_signal(
+            "no_test_touched",
+            "改了 %d 个源码文件，本次提交没有测试文件变动" % len(src),
+            [(p, None) for p in src]))
     if "schema" in kind_set:
-        risks.append({"code": "schema_changed", "level": "high",
-                      "detail": "涉及表结构/迁移文件: " + ", ".join(
-                          [p for p in paths if kinds[p] == "schema"][:3])})
+        sch = [p for p in paths if kinds[p] == "schema"]
+        signals.append(make_signal("schema_changed",
+                                   "涉及表结构/迁移文件: " + ", ".join(sch[:3]),
+                                   [(p, None) for p in sch]))
     if "auth" in kind_set:
-        risks.append({"code": "auth_changed", "level": "medium",
-                      "detail": "涉及鉴权/权限相关路径: " + ", ".join(
-                          [p for p in paths if kinds[p] == "auth"][:3])})
+        au = [p for p in paths if kinds[p] == "auth"]
+        signals.append(make_signal("auth_changed",
+                                   "涉及鉴权/权限相关路径: " + ", ".join(au[:3]),
+                                   [(p, None) for p in au]))
     if "dependency" in kind_set:
-        risks.append({"code": "dependency_changed", "level": "medium",
-                      "detail": "依赖清单变动: " + ", ".join(
-                          [p for p in paths if kinds[p] == "dependency"][:3])})
+        dep = [p for p in paths if kinds[p] == "dependency"]
+        signals.append(make_signal("dependency_changed",
+                                   "依赖清单变动: " + ", ".join(dep[:3]),
+                                   [(p, None) for p in dep]))
 
     for sc in signature_changes:
         pending = callers_not_updated.get(sc["name"], 0)
         if pending:
-            risks.append({"code": "signature_changed_callers_not_updated",
-                          "level": "high",
-                          "detail": "%s 的参数从 %s 变成 %s，但还有 %d 个调用点所在文件"
-                                    "没在本次提交里修改" % (sc["name"], sc["old_params"] or "?",
-                                                       sc["new_params"] or "?", pending)})
+            signals.append(make_signal(
+                "signature_changed_callers_not_updated",
+                "%s 的参数从 %s 变成 %s；仓库里有 %d 个文件调用它，但本次没有修改"
+                % (sc["name"], sc["old_params"] or "?", sc["new_params"] or "?", pending),
+                [(sc.get("file"), sc.get("line"))]))
 
     debug_hits, todo_hits, comment_hits, hard_hits = [], [], [], []
     error_removed = []
     for path, fd in commit_files.items():
         if kinds.get(path) not in scan_kinds:
-            continue          # 文档、依赖清单里的字符串不算代码风险
+            continue          # 文档、依赖清单里的字符串不算代码线索
+        added_at = fd.get("added_at") or []
         cli = path.endswith(".py") and is_cli_entry(repo, path)
-        for line in fd["added"]:
+        for idx, line in enumerate(fd["added"]):
+            ln = added_at[idx] if idx < len(added_at) else None
             if RE_DEBUG_OUTPUT.search(line) and not cli:
-                debug_hits.append(path)
+                debug_hits.append((path, ln))
             if RE_TODO.search(line):
-                todo_hits.append(path)
+                todo_hits.append((path, ln))
             if RE_COMMENTED_CODE.match(line) and len(line) > 20:
-                comment_hits.append(path)
+                comment_hits.append((path, ln))
             if RE_HARDCODED.search(line):
-                hard_hits.append(path)
-        for line in fd["removed"]:
+                hard_hits.append((path, ln))
+        removed_at = fd.get("removed_at") or []
+        per_file = 0
+        for idx, line in enumerate(fd["removed"]):
             if RE_ERROR_HANDLING_REMOVE.search(line):
-                error_removed.append(path)
-                break
+                # 一个文件里删了整段 try/catch，不必把每一行都列出来
+                if per_file < 2:
+                    ln = removed_at[idx] if idx < len(removed_at) else None
+                    error_removed.append((path, ln))
+                per_file += 1
 
     if error_removed:
-        risks.append({"code": "removed_error_handling", "level": "high",
-                      "detail": "删除了含异常/空值判断的行: " +
-                                ", ".join(sorted(set(error_removed))[:3])})
+        files_n = len({p for p, _ in error_removed})
+        signals.append(make_signal(
+            "removed_error_handling",
+            "删除的行里含异常/空值判断结构，涉及 %d 个文件" % files_n,
+            error_removed))
     if debug_hits:
-        risks.append({"code": "debug_output_left", "level": "medium",
-                      "detail": "新增了调试输出: " + ", ".join(sorted(set(debug_hits))[:3])})
+        signals.append(make_signal("debug_output_left",
+                                   "新增 %d 处调试输出" % len(debug_hits), debug_hits))
     if todo_hits:
-        risks.append({"code": "todo_added", "level": "low",
-                      "detail": "新增了 TODO/FIXME 类注释: " +
-                                ", ".join(sorted(set(todo_hits))[:3])})
+        signals.append(make_signal("todo_added",
+                                   "新增 %d 处 TODO/FIXME 类标记" % len(todo_hits), todo_hits))
     if comment_hits:
-        risks.append({"code": "commented_out_code", "level": "low",
-                      "detail": "疑似注释掉的代码: " + ", ".join(sorted(set(comment_hits))[:3])})
+        signals.append(make_signal("commented_out_code",
+                                   "新增 %d 行疑似注释掉的代码" % len(comment_hits),
+                                   comment_hits))
     if hard_hits:
-        risks.append({"code": "hardcoded_endpoint", "level": "low",
-                      "detail": "新增行里出现地址/绝对路径: " +
-                                ", ".join(sorted(set(hard_hits))[:3])})
+        signals.append(make_signal("hardcoded_endpoint",
+                                   "新增行里出现 %d 处地址/绝对路径" % len(hard_hits),
+                                   hard_hits))
     if total_del > total_ins * 2 and total_del >= 30:
-        risks.append({"code": "net_deletion", "level": "low",
-                      "detail": "删除 %d 行、新增 %d 行，以删为主" % (total_del, total_ins)})
-    big = [p for p, fd in commit_files.items()
+        signals.append(make_signal(
+            "net_deletion",
+            "删除 %d 行、新增 %d 行，以删为主" % (total_del, total_ins)))
+    big = [(p, None) for p, fd in commit_files.items()
            if len(fd["added"]) + len(fd["removed"]) >= 400]
     if big:
-        risks.append({"code": "large_single_file", "level": "low",
-                      "detail": "单文件改动超 400 行: " + ", ".join(big[:2])})
+        signals.append(make_signal("large_single_file",
+                                   "单文件改动超过 400 行", big))
     if len(paths) > 15:
-        risks.append({"code": "many_files", "level": "low",
-                      "detail": "一个提交改了 %d 个文件，粒度偏大" % len(paths)})
-    return risks
+        signals.append(make_signal("many_files",
+                                   "一个提交改了 %d 个文件" % len(paths)))
+
+    order = {"high": 0, "medium": 1, "low": 2}
+    signals.sort(key=lambda s: order.get(s["priority"], 3))
+    return signals
+
+
+# ---------------------------------------------------------------- 审查覆盖
+
+def build_coverage(files, kinds, budget_hit, truncated_files=None):
+    """审到了什么、哪里是盲区。review 报告必须能回答这个问题。"""
+    truncated_files = {p.replace(os.sep, "/") for p in (truncated_files or [])}
+    reviewed, no_diff, truncated, not_code = [], [], [], []
+    for path, fd in files.items():
+        norm = path.replace(os.sep, "/")
+        total = len(fd["added"]) + len(fd["removed"])
+        if total == 0:
+            no_diff.append(path)
+        elif norm in truncated_files:
+            truncated.append(path)
+        elif kinds.get(path) in ("docs", "dependency"):
+            not_code.append(path)
+        else:
+            reviewed.append(path)
+    notes = []
+    if no_diff:
+        notes.append("%d 个文件没有可解析的增删行（二进制、纯重命名或仅改权限），"
+                     "内容未审" % len(no_diff))
+    if truncated:
+        notes.append("%d 个文件被采集的字符上限截断，只看到片段开头，"
+                     "不能据此判断完整意图" % len(truncated))
+    if not_code:
+        notes.append("%d 个文件属于文档或依赖清单，未做代码级审查" % len(not_code))
+    if budget_hit:
+        notes.append("调用点统计超出时间预算，部分符号的影响面没有算完")
+    return {
+        "reviewed_count": len(reviewed),
+        "reviewed_files": reviewed,
+        "no_diff_files": no_diff[:6],
+        "truncated_files": truncated[:6],
+        "not_code_files": not_code[:6],
+        "grep_budget_exhausted": bool(budget_hit),
+        "scope": "只覆盖 diff 的新增与删除行（-U0），不含未改动的上下文与函数体全貌",
+        "notes": notes,
+    }
+
+
+def merge_coverage(items):
+    """把各 commit 的覆盖情况汇总成仓库级，供 review 报告写「覆盖与盲区」"""
+    items = [c for c in items if c]
+    if not items:
+        return {}
+
+    def uniq(seq):
+        out = []
+        for x in seq:
+            if x not in out:
+                out.append(x)
+        return out
+
+    reviewed, no_diff, truncated, not_code, notes = [], [], [], [], []
+    budget = False
+    for c in items:
+        reviewed += c.get("reviewed_files") or []
+        no_diff += c.get("no_diff_files") or []
+        truncated += c.get("truncated_files") or []
+        not_code += c.get("not_code_files") or []
+        notes += c.get("notes") or []
+        budget = budget or c.get("grep_budget_exhausted")
+    reviewed, no_diff = uniq(reviewed), uniq(no_diff)
+    truncated, not_code = uniq(truncated), uniq(not_code)
+    return {
+        "reviewed_count": len(reviewed),
+        "reviewed_files": reviewed[:12],
+        "no_diff_files": no_diff[:8],
+        "truncated_files": truncated[:8],
+        "not_code_files": not_code[:8],
+        "grep_budget_exhausted": budget,
+        "notes": uniq(notes),
+        "scope": "只覆盖 diff 的新增与删除行（-U0），不含未改动的上下文与函数体全貌",
+    }
+
+
+# ---------------------------------------------------------------- 主题聚类
+
+SRC_ROOT_SEGS = {"src", "main", "test", "tests", "java", "kotlin", "scala",
+                 "python", "lib", "source", "sources"}
+TLD_SEGS = {"com", "org", "net", "io", "cn", "dev", "app"}
+
+
+def module_key(path):
+    """把文件路径压成一个模块标识，用来跨 commit 归并主题。"""
+    d = os.path.dirname(path.replace("\\", "/"))
+    if not d:
+        return "(仓库根)"
+    parts = [x for x in d.split("/") if x]
+    i = 0
+    while i < len(parts) and parts[i].lower() in SRC_ROOT_SEGS:
+        i += 1
+    rest = parts[i:]
+    while len(rest) > 1 and rest[0].lower() in TLD_SEGS:
+        rest = rest[1:]
+    return "/".join(rest) if rest else parts[-1]
+
+
+def _theme_label(mod_lists):
+    """按「有多少个 commit 碰到这个模块」排序，而不是按 de-dupe 后的并集计数。
+
+    并集会把重复元素吃掉，导致所有模块计数都是 1，标签顺序随 set 的哈希顺序漂移。
+    """
+    score = collections.Counter()
+    for mods in mod_lists:
+        for seg in {m.split("/")[-1] for m in mods}:
+            if seg == "(仓库根)":
+                continue          # 根目录文件不构成主题名
+            score[seg] += 1
+    return "、".join(s for s, _ in score.most_common(2)) or "(未识别模块)"
+
+
+def group_themes(commit_infos):
+    """把同一天多个 commit 按改动模块与公共符号聚类。
+
+    这是机械归并，只回答「哪几个提交明显在改同一块东西」，
+    回答不了「它们合起来讲了一件什么事」——后者要人来归纳。
+    """
+    n = len(commit_infos)
+    if n == 0:
+        return []
+    mods, syms = [], []
+    for an in commit_infos:
+        mods.append({module_key(p) for p in (an.get("paths") or [])})
+        syms.append({name for name, _ in (an.get("new_symbols") or [])}
+                    | {sc["name"] for sc in (an.get("signature_changes") or [])})
+
+    parent = list(range(n))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            if (mods[i] & mods[j]) or (syms[i] & syms[j]):
+                ri, rj = find(i), find(j)
+                if ri != rj:
+                    parent[rj] = ri
+
+    buckets = collections.defaultdict(list)
+    for i in range(n):
+        buckets[find(i)].append(i)
+
+    themes = []
+    for idxs in buckets.values():
+        keys, shared = set(), set()
+        members = []
+        for i in idxs:
+            keys |= mods[i]
+            shared |= syms[i]
+            members.append(mods[i])
+        themes.append({
+            "label": _theme_label(members),
+            "modules": sorted(keys)[:6],
+            "commits": [commit_infos[i].get("short") for i in idxs],
+            "commit_count": len(idxs),
+            "shared_symbols": sorted(shared)[:6],
+            "is_single": len(idxs) == 1,
+            "insertions": sum(commit_infos[i].get("insertions") or 0 for i in idxs),
+            "deletions": sum(commit_infos[i].get("deletions") or 0 for i in idxs),
+        })
+    themes.sort(key=lambda t: (-t["commit_count"], t["label"]))
+    for i, t in enumerate(themes, 1):
+        t["id"] = i
+    return themes
 
 
 def infer_change_kinds(commit_files, kinds, new_symbols, removed_symbols,
@@ -634,7 +965,7 @@ def message_signal(subject):
     return {"usable": True, "reason": ""}
 
 
-def analyze_commit(repo, commit, budget, has_tests=True):
+def analyze_commit(repo, commit, budget, has_tests=True, truncated_files=None):
     hash_ = commit["hash"]
     patch, ok = run_git(repo, ["show", "--format=", "--unified=0",
                                "--no-renames", "--no-color", hash_], timeout=90)
@@ -655,6 +986,7 @@ def analyze_commit(repo, commit, budget, has_tests=True):
         ins += len(fd["added"])
         dele += len(fd["removed"])
         in_test = kinds.get(path) == "test"
+        added_at = fd.get("added_at") or []
         removed_map = {}
         for line in fd["removed"]:
             for kind, name in symbols_in_line(line, ext):
@@ -663,7 +995,8 @@ def analyze_commit(repo, commit, budget, has_tests=True):
                 sig = signature_of(line, name)
                 if sig:
                     removed_map[name] = sig
-        for line in fd["added"]:
+        for idx, line in enumerate(fd["added"]):
+            ln = added_at[idx] if idx < len(added_at) else None
             for kind, name in symbols_in_line(line, ext):
                 if in_test:
                     test_symbols.append(name)
@@ -673,7 +1006,7 @@ def analyze_commit(repo, commit, budget, has_tests=True):
                 if sig and name in removed_map:
                     old, new = normalize_params(removed_map[name]), normalize_params(sig)
                     if old != new:
-                        sig_pairs.append({"name": name, "file": path,
+                        sig_pairs.append({"name": name, "file": path, "line": ln,
                                           "old_params": old, "new_params": new})
 
     # 影响面：只查「本次新增或被改签名」的符号，控制调用次数
@@ -710,10 +1043,11 @@ def analyze_commit(repo, commit, budget, has_tests=True):
             impact.append(entry)
             callers_not_updated[name] = len({h[0] for h in outside})
 
-    risks = collect_risks(files, kinds, sig_pairs, callers_not_updated, ins, dele,
-                          repo, has_tests=has_tests)
+    signals = collect_signals(files, kinds, sig_pairs, callers_not_updated, ins, dele,
+                              repo, has_tests=has_tests)
     change_kinds = infer_change_kinds(files, kinds, new_symbols, removed_symbols,
                                       sig_pairs, ins, dele)
+    coverage = build_coverage(files, kinds, budget_hit, truncated_files)
 
     patterns = []
     added_paths = {p.replace(os.sep, "/") for p, fd in files.items() if fd["status"] == "新增"}
@@ -746,38 +1080,112 @@ def analyze_commit(repo, commit, budget, has_tests=True):
         "signature_changes": sig_pairs[:6],
         "impact": impact[:8],
         "sibling_patterns": patterns[:4],
-        "risks": risks,
+        "paths": sorted(files)[:30],
+        "signals": signals,
+        "coverage": coverage,
         "change_kinds": change_kinds,
         "grep_budget_exhausted": budget_hit,
     }
 
 
+STATIC_LANGS = {".java", ".kt", ".kts", ".scala", ".cs", ".fs", ".go", ".rs",
+                ".swift", ".c", ".cc", ".cpp", ".h", ".hpp", ".m", ".mm", ".dart"}
+DYNAMIC_LANGS = {".py", ".pyi", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte",
+                 ".rb", ".php", ".lua", ".pl"}
+TYPED_JS = {".ts", ".tsx"}
+
+
+def lang_trait(path):
+    """语言决定了「调用点没跟改」在什么时候爆炸。
+
+    Java 没有默认参数，C# 有 optional，Python 要到运行到那一行才报错。
+    问句必须按语言分开，否则会问出「Java 靠默认参数兼容吗」这种外行问题。
+    """
+    ext = os.path.splitext(path or "")[1].lower()
+    if ext in STATIC_LANGS:
+        return "static"
+    if ext in TYPED_JS:
+        return "typed-js"
+    if ext in DYNAMIC_LANGS:
+        return "dynamic"
+    return "unknown"
+
+
 def questions_for(an):
-    """把机械发现翻译成具体问题——问题也必须来自事实，不能凭空问"""
-    qs = []
-    for r in an.get("risks", []):
-        if r["code"] == "signature_changed_callers_not_updated":
-            qs.append("%s 是编译期就报错、还是靠默认参数兼容的？如果两者都不是，"
-                      "未跟改的调用点会不会运行时报错？" % r["detail"].split("，")[0])
-        elif r["code"] == "removed_error_handling":
-            qs.append("删除的那几行异常/空值判断，是收敛到上层统一处理了，"
-                      "还是这个分支现在不需要记日志了？")
-        elif r["code"] == "net_deletion":
-            qs.append("这次以删除为主（-{d}/+{i}），删掉的是死代码、重复实现，还是整块功能？"
-                      .format(d=an.get("deletions"), i=an.get("insertions")))
-        elif r["code"] == "debug_output_left":
-            qs.append("新增的调试输出是准备提测前留着方便排查，还是忘了删？")
-        elif r["code"] == "hardcoded_endpoint":
-            qs.append("新增的地址/路径是写死的常量，后面要挪到配置里吗？")
-        elif r["code"] == "no_test_touched":
-            qs.append("这次没动测试，是已有用例覆盖了，还是靠手工验证的？")
-    for ia in an.get("impact", [])[:3]:
+    """把线索翻译成具体问题。
+
+    只问「线索指向的、本人一句话能答清的」事，不生成万能问句。
+    每个问题都要能指到某个文件或某次提交，指不到就不问。
+    """
+    qs, seen = [], set()
+
+    def add(q):
+        if q not in seen:
+            seen.add(q)
+            qs.append(q)
+
+    for sig in an.get("signals") or []:
+        code = sig["code"]
+        locs = sig.get("locations") or []
+        where = ""
+        if locs:
+            f = locs[0]["file"].replace("\\", "/")
+            where = f.split("/")[-1]
+            if locs[0].get("line"):
+                where += ":%d" % locs[0]["line"]
+
+        if code == "signature_changed_callers_not_updated":
+            for sc in (an.get("signature_changes") or [])[:2]:
+                trait = lang_trait(sc.get("file"))
+                samples = []
+                for ia in an.get("impact") or []:
+                    if ia["symbol"] == sc["name"]:
+                        samples = [f.split("/")[-1] for f in ia["sample_files"][:2]]
+                        break
+                tg = "、".join(samples) or "其他未改动的文件"
+                if trait == "static":
+                    add("`%s` 从 %s 改成 %s 后，%s 里的调用还缺实参 —— "
+                        "编译一次就会报错。是这次没改完，还是有重载版本兜住了？"
+                        % (sc["name"], sc["old_params"], sc["new_params"], tg))
+                elif trait == "typed-js":
+                    add("`%s` 的参数变了，%s 没有跟改 —— 开了 strict 的话编译期会报错，"
+                        "如果调用处传的是 any 就会漏到运行时。哪种情况？"
+                        % (sc["name"], tg))
+                elif trait == "dynamic":
+                    add("`%s` 从 %s 改成 %s，%s 里的调用没有跟改 —— "
+                        "这种要执行到那一行才会报错。那条路径跑过了吗？"
+                        % (sc["name"], sc["old_params"], sc["new_params"], tg))
+                else:
+                    add("`%s` 的参数变了，%s 里的调用没有跟改。"
+                        "这个调用路径验证过吗？" % (sc["name"], tg))
+
+        elif code == "removed_error_handling":
+            add("%s 里被删掉的异常/空值判断，是收敛到上层统一处理了，"
+                "还是这个分支现在走不到了？" % (where or "这次提交"))
+        elif code == "schema_changed":
+            add("这次动了表结构，有配套的回滚脚本吗？存量数据是兼容的还是要回填？")
+        elif code == "debug_output_left":
+            add("%s 新增的输出是排查时留着，还是提测前要删掉？" % (where or "这几处新增行"))
+        elif code == "hardcoded_endpoint":
+            add("%s 里的地址是写死的，后面要挪到配置里吗？" % (where or "新增行"))
+        elif code == "net_deletion":
+            add("这次以删除为主（-%s/+%s），删掉的是死代码、重复实现，还是整块功能？"
+                % (an.get("deletions"), an.get("insertions")))
+        elif code == "no_test_touched":
+            add("仓库里已有测试，本次没动 —— 是这次改动能被既有用例覆盖，"
+                "还是只做了手工验证？")
+        elif code == "commented_out_code":
+            add("%s 里注释掉的那段是准备回滚用的吗？如果是临时的，提测前清掉比较好。"
+                % (where or "新增行"))
+
+    # 影响面：只在「引用多、且完全没有测试引用」时才值得问
+    for ia in (an.get("impact") or [])[:3]:
         if ia["refs_outside_change"] >= 3 and ia["in_tests"] == 0:
-            qs.append("%s 在 %d 个未改动文件里被引用（%s），但没有测试引用它——"
-                      "这些调用方是谁在用，改动会不会影响他们？"
-                      % (ia["symbol"], ia["ref_files_outside"],
-                         "、".join(ia["sample_files"][:2])))
-    return qs[:5]
+            add("`%s` 在 %d 个本次未改动的文件里被引用（%s），没有任何测试引用它 —— "
+                "这些调用方现在还在用吗？"
+                % (ia["symbol"], ia["ref_files_outside"],
+                   "、".join(f.split("/")[-1] for f in ia["sample_files"][:2])))
+    return qs[:6]
 
 
 # ---------------------------------------------------------------- 主流程
@@ -812,7 +1220,8 @@ def pick_evidence(data_dir, date_str):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="对采集到的提交做静态分析")
+    ap = argparse.ArgumentParser(
+        description="为每日 review 准备素材：主题归类、审查线索、覆盖范围、验证命令")
     ap.add_argument("--evidence", help="采集证据 JSON，默认取 raw/ 里最新一份")
     ap.add_argument("--date", help="指定日期 YYYY-MM-DD")
     ap.add_argument("--data-dir", help="数据目录")
@@ -843,20 +1252,33 @@ def main():
             out["warnings"].append("%s: 目录不存在，跳过分析" % repo.get("name"))
             out["repos"].append(r)
             continue
-        r["verify"] = detect_verify(path)
+        cmds = detect_verify(path)
+        r["verify"] = {
+            "commands": cmds,
+            "state": "not_run",
+            "note": ("以上命令从工程文件推断，本次没有执行任何测试。"
+                     "跑没跑、通没通只有你的终端知道——报告里不许写成「已验证」。"
+                     if cmds else
+                     "没能从工程文件推出测试命令，本次无法验证。"),
+        }
         has_tests = repo_has_tests(path)
         r["has_tests"] = has_tests
         if has_tests is False:
-            r["notes"] = ["仓库内未发现测试文件，「本次没动测试」这条风险不适用"]
+            r["notes"] = ["仓库内未发现测试文件，所以「本次没动测试」这条线索不成立"]
+        truncated = (ev.get("privacy") or {}).get("code_truncated_files") or []
         for c in repo.get("commits", []):
-            an = analyze_commit(path, c, budget, has_tests=has_tests)
+            an = analyze_commit(path, c, budget, has_tests=has_tests,
+                                truncated_files=truncated)
             an["questions"] = questions_for(an)
             an["short"] = c.get("short")
             an["hash"] = c.get("hash")
             if an.get("grep_budget_exhausted"):
-                out["warnings"].append("调用点统计超出时间预算，%s 起的部分只做了符号与风险分析"
+                out["warnings"].append("调用点统计超出时间预算，%s 起的部分只做了符号与线索分析"
                                        % (an.get("short") or ""))
             r["commits"].append(an)
+        r["themes"] = group_themes([a for a in r["commits"] if not a.get("error")])
+        r["coverage"] = merge_coverage([a.get("coverage") for a in r["commits"]
+                                        if a.get("coverage")])
         out["repos"].append(r)
 
     out["summary"] = summarize(out)
@@ -866,7 +1288,14 @@ def main():
         for r in out["repos"]:
             for an in r["commits"]:
                 by_hash[an.get("hash")] = an
+        # 仓库级信息（验证命令、主题、覆盖范围）也写回，
+        # 否则报告里引用了 themes 或 verify 时，guard 对不上证据
+        by_path = {r.get("path"): r for r in out["repos"]}
         for repo in ev.get("repos", []):
+            meta = by_path.get(repo.get("path")) or {}
+            for key in ("verify", "themes", "coverage"):
+                if meta.get(key):
+                    repo[key] = meta[key]
             for c in repo.get("commits", []):
                 an = by_hash.get(c.get("hash"))
                 if an:
@@ -884,27 +1313,53 @@ def main():
 
 
 def summarize(out):
-    risks = collections.Counter()
+    signals = collections.Counter()
     kinds = collections.Counter()
-    high = []
+    themes, ask_first = [], []
+    total_commits = 0
     for r in out["repos"]:
-        for an in r["commits"]:
-            for rk in an.get("risks") or []:
-                risks[rk["code"]] += 1
-                if rk["level"] == "high":
-                    high.append({"commit": an.get("short"), "detail": rk["detail"]})
+        total_commits += len(r.get("commits") or [])
+        for t in r.get("themes") or []:
+            themes.append({"repo": r.get("name"), "label": t["label"],
+                           "commits": t["commits"], "commit_count": t["commit_count"]})
+        for an in r.get("commits") or []:
+            for sg in an.get("signals") or []:
+                signals[sg["code"]] += 1
+                if sg["priority"] == "high":
+                    ask_first.append({"commit": an.get("short"),
+                                      "title": sg["title"],
+                                      "detail": sg["detail"]})
             for k in an.get("change_kinds") or []:
                 kinds[k["kind"]] += 1
-    return {"risk_counts": dict(risks), "high_risks": high[:6],
-            "change_kinds": dict(kinds)}
+    return {
+        "commits": total_commits,
+        "signal_counts": dict(signals),
+        "ask_first": ask_first[:6],
+        "change_kinds": dict(kinds),
+        "themes": themes[:8],
+        "note": "signal 是审查线索，不是问题清单。"
+                "问题必须由审查者补上依据后自行判定，工具不做这个判断。",
+    }
+
+
+PRIORITY_LABEL = {"high": "先看", "medium": "留意", "low": "低"}
 
 
 def render(out):
     lines = []
     for r in out["repos"]:
         lines.append("== %s ==" % (r.get("name") or r.get("path")))
-        if r.get("verify"):
-            lines.append("验证命令: " + " / ".join(r["verify"]))
+        v = r.get("verify") or {}
+        if v.get("commands"):
+            lines.append("验证命令（本次未执行）: " + " / ".join(v["commands"]))
+        elif v.get("note"):
+            lines.append("验证: " + v["note"])
+        if r.get("themes"):
+            lines.append("主题（机械聚类，供归纳主线用）:")
+            for t in r["themes"]:
+                lines.append("  T%d %s ← %s%s"
+                             % (t["id"], t["label"], ", ".join(t["commits"]),
+                                "（单提交）" if t["is_single"] else ""))
         for an in r["commits"]:
             if an.get("error"):
                 lines.append("  %s  %s" % (an.get("short"), an["error"]))
@@ -933,12 +1388,31 @@ def render(out):
                 lines.append("    影响面: %s 共 %d 处引用，其中 %d 处在未改动文件（%d 个文件）"
                              % (ia["symbol"], ia["refs_total"], ia["refs_outside_change"],
                                 ia["ref_files_outside"]))
-            for rk in an["risks"]:
-                lines.append("    [%s] %s: %s" % (rk["level"], rk["code"], rk["detail"]))
+            if an.get("signals"):
+                lines.append("    审查线索（不是结论）:")
+                for sg in an["signals"][:6]:
+                    loc = ""
+                    if sg.get("locations"):
+                        l0 = sg["locations"][0]
+                        loc = " @ %s%s" % (l0["file"].split("/")[-1],
+                                           ":%d" % l0["line"] if l0.get("line") else "")
+                    lines.append("      [%s] %s%s"
+                                 % (PRIORITY_LABEL.get(sg["priority"], sg["priority"]),
+                                    sg["title"], loc))
+                    lines.append("            %s" % sg["detail"])
+                    if sg.get("not_shows"):
+                        lines.append("            证明不了: %s" % sg["not_shows"])
             for sp in an.get("sibling_patterns") or []:
                 lines.append("    惯例: " + sp["note"])
             for q in an["questions"][:3]:
                 lines.append("    ? " + q)
+        cov = r.get("coverage") or {}
+        if cov:
+            lines.append("审查覆盖: %d 个文件读到 diff" % (cov.get("reviewed_count") or 0)
+                         + ("；盲区 %d 项" % len(cov.get("notes") or [])
+                            if cov.get("notes") else ""))
+            for n in cov.get("notes") or []:
+                lines.append("  · " + n)
         lines.append("")
     if out.get("warnings"):
         lines.append("提示:")

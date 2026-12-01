@@ -56,6 +56,105 @@ def write_records(data_dir, records):
     os.replace(tmp, path)
 
 
+FINDING_LEVELS = ("P0", "P1", "P2")
+FINDING_STATUSES = ("open", "fixed", "wontfix", "stale")
+STORY_STATUSES = ("draft", "ready")
+
+# 面试故事的七个字段。ready 的判定只认这张表，不认 missing_fields 有没有被填——
+# 少填一个键就自动 ready 的故事，等于没有校验。
+STORY_FIELDS = ("background", "goal", "ownership", "decision",
+                "tradeoff", "result", "reflection")
+
+
+def confirmed_story_fields(s):
+    """故事里已确认的字段（去掉未知字段名和正文为空的）。"""
+    raw = [f for f in (s.get("confirmed_fields") or []) if isinstance(f, str)]
+    fields = s.get("fields") if isinstance(s.get("fields"), dict) else {}
+    return [f for f in STORY_FIELDS
+            if f in raw and not (f in fields and not str(fields[f]).strip())]
+
+
+def story_is_ready(s):
+    """能不能当面试故事用：状态为 ready 且七个字段都确认过。
+
+    stats 和 check 都走这个判定，避免只有 upsert 一条路径在把关。
+    """
+    return ((s.get("status") or "") == "ready"
+            and len(confirmed_story_fields(s)) == len(STORY_FIELDS))
+
+
+def normalize_story(s, notes):
+    """按必填字段清单校验单个故事，返回修正后的 status。
+
+    规则：confirmed_fields 是唯一事实来源，missing_fields 由它推导。
+    七个字段全部确认才算 ready；`fields` 里内容为空的，即使标了 confirmed 也不作数。
+    """
+    sid = s.get("id") or s.get("title") or "?"
+
+    raw = [f for f in (s.get("confirmed_fields") or []) if isinstance(f, str)]
+    unknown = [f for f in raw if f not in STORY_FIELDS]
+    if unknown:
+        notes.append("故事 %s 的 confirmed_fields 里有不认识的字段 %s，已忽略"
+                     % (sid, "、".join(unknown)))
+
+    # 标了确认但正文是空的，等于没确认
+    want = [f for f in STORY_FIELDS if f in raw]
+    fields = s.get("fields") if isinstance(s.get("fields"), dict) else {}
+    blank = [f for f in want if f in fields and not str(fields[f]).strip()]
+    if blank:
+        notes.append("故事 %s 的 %s 标了 confirmed 但内容为空，已按未确认处理"
+                     % (sid, "、".join(blank)))
+    confirmed = [f for f in want if f not in blank]
+
+    s["confirmed_fields"] = confirmed
+    missing = [f for f in STORY_FIELDS if f not in confirmed]
+    declared = s.get("missing_fields")
+    if isinstance(declared, list) and sorted(declared) != sorted(missing):
+        notes.append("故事 %s 的 missing_fields 与 confirmed_fields 对不上，已按后者重算"
+                     % sid)
+    s["missing_fields"] = missing
+
+    state = (s.get("status") or "draft").lower()
+    if state not in STORY_STATUSES:
+        notes.append("故事状态 %r 不认识，已置为 draft" % state)
+        state = "draft"
+    if state == "ready" and missing:
+        notes.append("故事 %s 标了 ready 但 %d 个字段未确认（%s），已改回 draft"
+                     % (sid, len(missing), "、".join(missing)))
+        state = "draft"
+    s["status"] = state
+    if state == "draft" and not missing:
+        notes.append("故事 %s 七个字段已齐，确认无误后可手动改成 ready" % sid)
+    return state
+
+
+def normalize_record(record):
+    """把 review / stories 的枚举字段规整一遍，返回提示信息。
+
+    不阻断写入——台账是人的记录，写错了应该提示而不是把整天的数据丢掉；
+    但级别、状态拼错会让 stats 的统计出错，所以顺手修正并告警。
+    """
+    notes = []
+    review = record.get("review")
+    if isinstance(review, dict):
+        for f in review.get("findings") or []:
+            level = (f.get("level") or "").upper()
+            if level and level not in FINDING_LEVELS:
+                notes.append("finding 级别 %r 不是 P0/P1/P2，已置为 P2" % level)
+                level = "P2"
+            f["level"] = level or "P2"
+            status = (f.get("status") or "open").lower()
+            if status not in FINDING_STATUSES:
+                notes.append("finding 状态 %r 不认识，已置为 open" % status)
+                status = "open"
+            f["status"] = status
+    for s in record.get("stories") or []:
+        if not isinstance(s, dict):
+            continue
+        normalize_story(s, notes)
+    return notes
+
+
 def cmd_upsert(args):
     data_dir = resolve_data_dir(args.data_dir)
     if args.file:
@@ -69,6 +168,8 @@ def cmd_upsert(args):
 
     record["date"] = args.date
     record.setdefault("updated_at", datetime.datetime.now().isoformat(timespec="seconds"))
+    for note in normalize_record(record):
+        print("[warn] " + note, file=sys.stderr)
 
     records = read_records(data_dir)
     kept = [r for r in records if r.get("date") != args.date]
@@ -113,6 +214,8 @@ def cmd_stats(args):
     totals = collections.Counter()
     langs, frameworks, modules = collections.Counter(), collections.Counter(), collections.Counter()
     kinds, projects, modes = collections.Counter(), collections.Counter(), collections.Counter()
+    findings, story_state, themes = collections.Counter(), collections.Counter(), []
+    open_findings = []
     for rec in records:
         totals["days"] += 1
         for key in ("commits", "insertions", "deletions", "files"):
@@ -130,6 +233,23 @@ def cmd_stats(args):
             projects[name] += 1
         if rec.get("mode"):
             modes[rec["mode"]] += 1
+
+        # review：按级别计数，未关闭的单列出来，避免周报漏掉遗留问题
+        review = rec.get("review") or {}
+        for f in review.get("findings") or []:
+            level = (f.get("level") or "?").upper()
+            findings[level] += 1
+            if (f.get("status") or "open") == "open":
+                open_findings.append({"date": rec.get("date"), "level": level,
+                                      "title": f.get("title") or "(未命名)",
+                                      "location": f.get("location") or ""})
+        for s in rec.get("stories") or []:
+            if isinstance(s, dict):
+                story_state["ready" if story_is_ready(s) else "draft"] += 1
+        for t in rec.get("themes") or []:
+            label = t.get("label") if isinstance(t, dict) else str(t)
+            if label and label not in themes:
+                themes.append(label)
 
     print("区间: %s ~ %s（%d 个有记录的日子）"
           % (records[0]["date"], records[-1]["date"], totals["days"]))
@@ -150,6 +270,23 @@ def cmd_stats(args):
         print("涉及框架: " + "、".join("%s(%d天)" % (k, v) for k, v in frameworks.most_common(8)))
     if modules:
         print("高频模块: " + "、".join("%s(%d)" % (k, v) for k, v in modules.most_common(8)))
+
+    if themes:
+        print("主线: " + "、".join(themes[:10]))
+    if findings:
+        order = ["P0", "P1", "P2"]
+        parts = ["%s %d" % (lv, findings[lv]) for lv in order if findings[lv]]
+        parts += ["%s %d" % (lv, findings[lv]) for lv in sorted(findings)
+                  if lv not in order]
+        print("review 问题: " + " / ".join(parts))
+    if open_findings:
+        print("未关闭 %d 条:" % len(open_findings))
+        for f in open_findings[:8]:
+            print("  [%s] %s  %s%s" % (f["level"], f["date"], f["title"],
+                                       "  @ " + f["location"] if f["location"] else ""))
+    if story_state:
+        print("面试故事: 可用 %d / 待补 %d"
+              % (story_state["ready"], story_state["draft"]))
     print("\n注：以上是工作痕迹统计，不代表贡献大小。")
     return 0
 
@@ -159,9 +296,24 @@ def cmd_check(args):
     records = read_records(data_dir)
     counter = collections.Counter(r.get("date") for r in records)
     dupes = {d: n for d, n in counter.items() if n > 1}
+    bad = 0
+    for rec in records:
+        for s in rec.get("stories") or []:
+            if not isinstance(s, dict) or (s.get("status") or "") != "ready":
+                continue
+            confirmed = confirmed_story_fields(s)
+            if len(confirmed) < len(STORY_FIELDS):
+                print("故事 %s（%s）标了 ready，但只有 %d/%d 个字段确认：%s"
+                      % (s.get("id") or s.get("title") or "?", rec.get("date"),
+                         len(confirmed), len(STORY_FIELDS),
+                         "、".join(f for f in STORY_FIELDS if f not in confirmed)))
+                bad += 1
     if dupes:
         print("发现重复日期（会导致周报重复计数）: %s" % dupes)
         print("运行 `--fix` 可保留每个日期最后一条")
+        return 1
+    if bad:
+        print("发现 %d 个「字段没齐却标 ready」的故事，重新 upsert 当天记录即可自动降级" % bad)
         return 1
     print("台账无重复日期，共 %d 条" % len(records))
     return 0
