@@ -63,7 +63,7 @@ update
 | 你的补记 | 开会、调研、读代码这些不产生 diff 的产出 |
 
 **关键设计：报告是表象，台账才是资产。**
-每天一个独立 md 文件，三十天后你会得到三十个互不相干的文件；而有 `ledger.jsonl`，写周报和述职就是一次查询。
+每天一个独立 md 文件，三十天后你会得到三十个互不相干的文件；而有 `台账.jsonl`，写周报和述职就是一次查询。
 
 ---
 
@@ -273,7 +273,7 @@ python ~/.workbuddy/skills/daily-worklog/scripts/collect_files.py --no-text
 
 ## 配置
 
-`config.json` 位于数据目录，全部字段可省略：
+`config.json` 位于配置目录（`~/.workbuddy/daily-worklog/`），全部字段可省略：
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
@@ -306,33 +306,60 @@ python ~/.workbuddy/skills/daily-worklog/scripts/collect_files.py --no-text
 
 **`day_start_hour = 4` 是有意为之**：加班到凌晨一点提交的代码，如果按自然日切会被算到第二天，然后你就漏了一整块产出。设成 4 表示凌晨 4 点前都归前一天。
 
-### 数据目录
+### 产物目录
 
-按顺序取第一个可用的：
+**产物跟着项目走，配置留在全局。** 两个目录分开：
 
-```
---data-dir  →  $DAILY_WORKLOG_HOME  →  ~/.workbuddy/daily-worklog
-            →  %APPDATA%\daily-worklog  (Windows)
-            →  ~/Library/Application Support/daily-worklog  (macOS)
-            →  $XDG_DATA_HOME/daily-worklog  (Linux)
-```
+| 目录 | 位置 | 内容 |
+|---|---|---|
+| 配置目录 | `~/.workbuddy/daily-worklog` | `config.json`、`repos.json` |
+| 产物目录 | `<仓库父目录>/worklog` | 与仓库同级，一天一个日期文件夹 |
 
-目录结构：
+产物目录按顺序取第一个可用的：
 
 ```
-<data_dir>/
+--data-dir  →  $DAILY_WORKLOG_HOME  →  config.json 的 data_dir
+            →  <仓库父目录>/worklog
+            →  config.json 的 last_data_dir（上次用过）
+            →  ~/.workbuddy/daily-worklog
+```
+
+在仓库里跑就跟着当前仓库（`git rev-parse --show-toplevel` 的上一级 + `worklog`），
+换项目只要 `cd` 过去；不在仓库里跑才沿用上次的位置。想固定某个位置，
+把路径写进 `config.json` 的 `data_dir`：
+
+```json
+{"data_dir": "D:/worklogs"}
+```
+
+目录结构 —— **一天一个文件夹，文件名中文可读，找某天直接翻那个文件夹**：
+
+```
+<仓库父目录>/worklog/                 产物目录（和仓库同级，不写进仓库）
+├── 2026-12-01/
+│   ├── 工作日报.md                  给组长/周报/述职看的（十节）
+│   ├── 代码review.md                给自己看的（五节，可长）
+│   ├── 采集证据.json                代码模式证据
+│   ├── 办公证据.json                办公模式证据
+│   ├── 补记.txt                     你的手写补记
+│   └── 工作汇报.md                  额外产物，按内容命名
+├── 2026-11-30/ …                    昨天、前天，一天一个
+├── 台账.jsonl                       成果台账，一天一条（按日期 upsert）
+├── 出口白名单.txt                   校验白名单（可选，一行一个允许出现的串）
+└── 说明.md                          首次建目录时自动写一份，免得以后忘了这是什么
+
+~/.workbuddy/daily-worklog/          配置目录（全局，所有项目共用）
 ├── config.json      配置
-├── repos.json       仓库注册表（自动维护，仅代码模式）
-├── raw/             每天原始证据
-│   ├── 2026-11-30.json          代码模式证据
-│   ├── 2026-11-30.files.json    办公模式证据
-│   └── 2026-11-30.notes.txt     你的手写补记
-├── reports/         每天成品报告 md
-│   ├── 2026-11-30.md            日报（三层，短）
-│   └── 2026-11-30-review.md     代码 review（五节，可长）
-├── ledger.jsonl     成果台账，一天一条（按日期 upsert，重跑不会重复）
-└── guard-allow.txt  出口校验白名单（可选，一行一个允许出现的串）
+└── repos.json       仓库注册表（自动维护，仅代码模式）
 ```
+
+**路径都由 `scripts/paths.py` 推算**（`report_path()` / `review_path()` / `evidence_path()` /
+`ledger_path()`），脚本里不硬编码目录名。改 `paths.py` 顶部的 `DIR_NAME`、`NAME_REPORT`
+这些常量，所有脚本和文档的口径一起变。
+
+从老布局（`<仓库名>-worklog/{raw,reports,ledger.jsonl}`）迁移：把 `raw/2026-12-01.json` 改名成
+`2026-12-01/采集证据.json`、`reports/2026-12-01.md` 改成 `2026-12-01/工作日报.md`、
+`reports/2026-12-01-review.md` 改成 `2026-12-01/代码review.md`、`ledger.jsonl` 改成 `台账.jsonl`。
 
 台账通过 `ledger.py` 读写，同一天重跑只覆盖当天记录：
 
@@ -352,8 +379,8 @@ python scripts/ledger.py check          # 检查历史遗留的重复日期
 
 | | 回答什么 | 读者 | 长度 |
 |---|---|---|---|
-| `reports/YYYY-MM-DD.md` | **事情推进到哪了** | 组长、周报、述职 | 十节固定骨架，每节只放该放的 |
-| `reports/YYYY-MM-DD-review.md` | **代码有没有问题** | 自己 | 可以长，重点是判断质量 |
+| `YYYY-MM-DD/工作日报.md` | **事情推进到哪了** | 组长、周报、述职 | 十节固定骨架，每节只放该放的 |
+| `YYYY-MM-DD/代码review.md` | **代码有没有问题** | 自己 | 可以长，重点是判断质量 |
 | 台账里的 `stories[]` | **今天有没有一件值得讲的事** | 几个月后的你 | 一天最多一件，默认只起草，缺字段就停在 draft |
 
 合并成一份就会四不像：日报被 review 的细节淹掉，review 的判断又会被日报的措辞软化。
@@ -516,7 +543,7 @@ python scripts/collect_files.py --no-text
 - `raw/<日期>.json` 里存的是过滤后的证据，但仍然包含路径和部分代码。**不要整份贴给外部服务**，也不要放进同步盘
 - 别因为「已经脱敏了」就放松。这是**模式匹配**，能挡住的是常见凭据写法，挡不住业务逻辑本身、自研格式的密钥、加密后的载荷、把密钥拆开拼接的代码。真正的保密要求，用 `--no-code`
 - 报告的每一处结论都不该引用被遮蔽的内容。看见 `***REDACTED***` 就当那一行不存在
-- `.gitignore` 已默认排除 `config.json`、`repos.json`、`raw/`、`reports/`、`ledger.jsonl`
+- 产物目录在仓库**外面**（和仓库同级），不需要往仓库 `.gitignore` 里加任何东西
 
 ---
 
@@ -525,7 +552,7 @@ python scripts/collect_files.py --no-text
 脱敏是在**采集时**猜「哪些内容不能出去」，猜不全。出口校验换个方向：在**报告写完之后**检查「有没有出现采集证据里从未有过的长随机串」。两者互补——前者防源头，后者防事故。
 
 ```bash
-python scripts/guard.py --report reports/2026-11-30.md
+python scripts/guard.py --report worklog/2026-11-30/工作日报.md
 ```
 
 ```

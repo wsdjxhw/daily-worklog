@@ -106,7 +106,7 @@ review 是给自己看的，允许不确定、允许说「这里我看不出来�
 
 **禁止事项**
 
-- 禁止把 `raw/<日期>.json` 整份贴给任何外部服务
+- 禁止把当天的 `采集证据.json` 整份贴给任何外部服务
 - 禁止跳过脱敏直接分析原文
 - 禁止在报告里复述被遮蔽的密钥值或敏感文件内容
 
@@ -133,9 +133,41 @@ python "<skill_dir>/scripts/collect.py" --summary --save
 | `--date yesterday` | 补昨天的，也可写 `2026-11-30` |
 | `--rescan` | 忽略注册表缓存重新扫描 |
 | `--repo <path>` | 临时指定仓库，可重复 |
+| `--data-dir <path>` | 一次性覆盖产物目录（默认与仓库同级的 `worklog/`） |
 
 仓库发现优先级：`--repo` → `config.repos` → `repos.json` 注册表 → `roots` + 当前目录 → 不做全盘扫描。
-数据目录：`--data-dir` → `$DAILY_WORKLOG_HOME` → `~/.workbuddy/daily-worklog` → 平台标准目录。
+**产物放哪**（两处目录，职责分开）：
+
+| 目录 | 位置 | 放什么 |
+|---|---|---|
+| 配置目录 | `~/.workbuddy/daily-worklog` | `config.json`、`repos.json`，全局共享，换项目不用重配 |
+| 产物目录 | `<仓库父目录>/worklog` | 与仓库同级，**一天一个日期文件夹**，跟着项目走 |
+
+产物目录的形状（写盘严格照这个来，不要自建子目录）：
+
+```
+worklog/                          ← 和仓库同级，不在仓库内部
+├── 2026-12-01/                   日期文件夹，名字就是日期
+│   ├── 工作日报.md               十节结构
+│   ├── 代码review.md             五节结构
+│   ├── 采集证据.json             代码模式证据（--save 时写）
+│   ├── 办公证据.json             办公模式证据
+│   ├── 补记.txt                  手写补记
+│   └── 工作汇报.md               额外产物（按内容命名）
+├── 台账.jsonl
+├── 出口白名单.txt
+└── 说明.md                       首次建目录时自动生成
+```
+
+产物目录优先级：`--data-dir` → `$DAILY_WORKLOG_HOME` → `config.json` 的 `data_dir`（想钉死位置就写这个）
+→ 仓库同级 `worklog/` → `last_data_dir`（上次用过的位置）→ 配置目录。
+
+**路径别手拼**：一律用 `scripts/paths.py` 的 `report_path()` / `review_path()` / `evidence_path()` /
+`notes_path()` / `ledger_path()`。拼 `reports/`、`raw/<日期>.json` 这些旧路径都是错的——
+旧布局已经不存在了，写进去的东西下次找不到。
+
+**在仓库里跑就跟着仓库走，换项目只要 cd 过去**；不在仓库里跑（比如在笔记目录补日报）才用上次的位置。
+采集器每次都会把实际用的目录打进 `notes`（`数据目录: … (仓库同级（aas 的上级目录）)`），报告里照抄这个来源说明。
 
 ---
 
@@ -147,7 +179,7 @@ python "<skill_dir>/scripts/collect.py" --summary --save
 python "<skill_dir>/scripts/analyze.py" --summary --merge
 ```
 
-`--merge` 按 hash 写回 `raw/<日期>.json`，`guard.py` 因此能校验报告里引用的符号与命令是否真在证据里。
+`--merge` 按 hash 写回当天日期文件夹的 `采集证据.json`，`guard.py` 因此能校验报告里引用的符号与命令是否真在证据里。
 
 | 字段 | 含义 | 能支撑什么 |
 |---|---|---|
@@ -256,7 +288,7 @@ python "<skill_dir>/scripts/analyze.py" --summary --merge
 
 ## 第 3 步：写每日 review（代码模式的核心产出）
 
-路径：`<data_dir>/reports/YYYY-MM-DD-review.md`。
+路径：`<产物目录>/YYYY-MM-DD/代码review.md`（用 `paths.review_path()` 算）。
 审查对象是**当天全部 diff**，不是单个 commit——先按主题合并，再逐条审。
 
 ### 问题的准入标准
@@ -430,7 +462,7 @@ try/catch；`4c8e2a1` 随后在同一文件补了一处审计调用。两个提�
 
 ## 第 4 步：写日报（十节骨架，结构照抄）
 
-路径：`<data_dir>/reports/YYYY-MM-DD.md`。
+路径：`<产物目录>/YYYY-MM-DD/工作日报.md`（用 `paths.report_path()` 算）。
 
 **结构以 `<skill_dir>/assets/template-report.md` 为准**，动手前先读它，照着逐节填。
 完整可读样例：`<skill_dir>/assets/example-report.md`。
@@ -600,10 +632,10 @@ python "<skill_dir>/scripts/ledger.py" check
 
 ```bash
 # 1) 结构：章节是否与 assets/template-report.md 一致
-python "<skill_dir>/scripts/template_check.py" --report "<data_dir>/reports/2026-12-01.md"
+python "<skill_dir>/scripts/template_check.py" --report "<产物目录>/2026-12-01/工作日报.md"
 
 # 2) 内容：报告里有没有证据之外的串
-python "<skill_dir>/scripts/guard.py" --report "<data_dir>/reports/2026-12-01.md"
+python "<skill_dir>/scripts/guard.py" --report "<产物目录>/2026-12-01/工作日报.md"
 ```
 
 `template_check.py` 返回 `2` = 缺节、顺序乱或多出章节。**这时不要说「内容其实都写了」——
@@ -616,7 +648,7 @@ python "<skill_dir>/scripts/guard.py" --report "<data_dir>/reports/2026-12-01.md
 **发现可疑时的处理顺序**
 
 1. 直接删掉那句话，改成描述性文字（「用本地测试密钥联调」而不是把密钥写出来）
-2. 确认是正当内容（比如公司文档链接、公开仓库地址）→ 追加进 `<data_dir>/guard-allow.txt`，一行一个
+2. 确认是正当内容（比如公司文档链接、公开仓库地址）→ 追加进 `<产物目录>/出口白名单.txt`，一行一个
 3. 实在要保留原文 → `--fix` 生成 `.guarded.md`，用脱敏版替换，**并在本次对话里告知我哪几行被替换过**
 
 **不要做的事**
@@ -735,11 +767,11 @@ python "<skill_dir>/scripts/collect_files.py" --note "下午和财务对齐了�
 
 ### 出口校验
 
-和代码模式同一套，两条都要跑，`guard.py` 会自动找 `raw/<date>.files.json`：
+和代码模式同一套，两条都要跑，`guard.py` 会去报告所在的日期文件夹找 `办公证据.json`：
 
 ```bash
-python "<skill_dir>/scripts/template_check.py" --report "<data_dir>/reports/2026-12-01.md" --mode office
-python "<skill_dir>/scripts/guard.py" --report "<data_dir>/reports/2026-12-01.md"
+python "<skill_dir>/scripts/template_check.py" --report "<产物目录>/2026-12-01/工作日报.md" --mode office
+python "<skill_dir>/scripts/guard.py" --report "<产物目录>/2026-12-01/工作日报.md"
 ```
 
 ---

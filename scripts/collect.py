@@ -23,6 +23,8 @@ import subprocess
 import sys
 import time
 
+import paths
+
 VERSION = "0.2.1"
 
 # ---------------------------------------------------------------- 常量
@@ -235,24 +237,10 @@ DEFAULT_CONFIG = {
 
 # ---------------------------------------------------------------- 路径
 
-def resolve_data_dir(explicit=None):
-    """数据目录优先级: --data-dir > $DAILY_WORKLOG_HOME > 平台目录"""
-    if explicit:
-        return os.path.abspath(os.path.expanduser(explicit))
-    env = os.environ.get("DAILY_WORKLOG_HOME")
-    if env:
-        return os.path.abspath(os.path.expanduser(env))
-    home = os.path.expanduser("~")
-    workbuddy = os.path.join(home, ".workbuddy")
-    if os.path.isdir(workbuddy):
-        return os.path.join(workbuddy, "daily-worklog")
-    if sys.platform == "win32":
-        base = os.environ.get("APPDATA") or os.path.join(home, "AppData", "Roaming")
-    elif sys.platform == "darwin":
-        base = os.path.join(home, "Library", "Application Support")
-    else:
-        base = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
-    return os.path.join(base, "daily-worklog")
+def resolve_data_dir(explicit=None, repo=None):
+    """数据目录：--data-dir > $DAILY_WORKLOG_HOME > config.data_dir >
+    仓库同级 <repo>-worklog > last_data_dir > 配置目录。规则见 paths.py"""
+    return paths.resolve_data_dir(explicit, repo)
 
 
 def default_roots():
@@ -270,8 +258,12 @@ def default_roots():
     return [r for r in roots if os.path.isdir(r)]
 
 
-def load_config(data_dir):
-    path = os.path.join(data_dir, "config.json")
+def load_config(_unused=None):
+    """配置固定在全局目录（~/.workbuddy/daily-worklog/config.json），与产物分开。
+
+    参数保留是为了兼容旧调用方；传进来的目录不再影响配置位置。
+    """
+    path = paths.config_path()
     cfg = dict(DEFAULT_CONFIG)
     if os.path.isfile(path):
         try:
@@ -282,12 +274,12 @@ def load_config(data_dir):
     return cfg
 
 
-def save_config(data_dir, cfg):
-    os.makedirs(data_dir, exist_ok=True)
-    path = os.path.join(data_dir, "config.json")
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(cfg, fh, ensure_ascii=False, indent=2)
-    return path
+def save_config(cfg, _unused=None):
+    """写回全局配置目录。data_dir 由 paths.write_settings 统一处理。"""
+    base = paths.read_settings()
+    merged = dict(base)
+    merged.update(cfg)
+    return paths.write_settings(merged)
 
 
 # ---------------------------------------------------------------- git
@@ -364,8 +356,9 @@ def discover(roots, max_depth=3, budget=8.0):
     return found, timed_out, round(time.monotonic() - started, 2)
 
 
-def load_registry(data_dir):
-    path = os.path.join(data_dir, "repos.json")
+def load_registry(_unused=None):
+    """仓库注册表也放全局目录，换项目不用重扫。"""
+    path = os.path.join(paths.settings_dir(), "repos.json")
     if not os.path.isfile(path):
         return []
     try:
@@ -376,9 +369,10 @@ def load_registry(data_dir):
         return []
 
 
-def save_registry(data_dir, repos, source="scan"):
-    os.makedirs(data_dir, exist_ok=True)
-    path = os.path.join(data_dir, "repos.json")
+def save_registry(repos, source="scan", _unused=None):
+    settings = paths.settings_dir()
+    os.makedirs(settings, exist_ok=True)
+    path = os.path.join(settings, "repos.json")
     existing = {}
     if os.path.isfile(path):
         try:
@@ -401,7 +395,7 @@ def save_registry(data_dir, repos, source="scan"):
     return path
 
 
-def resolve_repos(cfg, data_dir, explicit, force_rescan, notes):
+def resolve_repos(cfg, explicit, force_rescan, notes, data_dir=None):
     """仓库来源优先级: 显式 > 配置 > 注册表 > 扫描"""
     if explicit:
         notes.append("仓库来源: 命令行 --repo")
@@ -411,7 +405,7 @@ def resolve_repos(cfg, data_dir, explicit, force_rescan, notes):
         notes.append("仓库来源: config.json 的 repos")
         return [os.path.abspath(os.path.expanduser(p)) for p in cfg["repos"]], "config"
 
-    cached = [] if force_rescan else load_registry(data_dir)
+    cached = [] if force_rescan else load_registry()
     if cached:
         notes.append("仓库来源: 注册表缓存 (%d 个)，跳过扫描" % len(cached))
         return cached, "registry"
@@ -429,7 +423,7 @@ def resolve_repos(cfg, data_dir, explicit, force_rescan, notes):
         notes.append("扫描达到 %ss 预算被截断，可能漏掉部分仓库；可调大 scan_budget_seconds"
                      % cfg.get("scan_budget_seconds", 8))
     if found:
-        save_registry(data_dir, found, "scan")
+        save_registry(found, "scan")
     return found, "scan"
 
 
@@ -782,7 +776,7 @@ def main():
     ap.add_argument("--force", action="store_true", help="配合 --init 覆盖已有配置")
     ap.add_argument("--discover", action="store_true", help="只列出发现的仓库")
     ap.add_argument("--rescan", action="store_true", help="忽略注册表重新扫描")
-    ap.add_argument("--save", action="store_true", help="把原始证据写入 raw/")
+    ap.add_argument("--save", action="store_true", help="把原始证据写入 <产物目录>/<日期>/采集证据.json")
     ap.add_argument("--summary", action="store_true", help="打印可读摘要而非 JSON")
     ap.add_argument("--no-code", action="store_true",
                     help="完全不输出代码片段，只保留提交摘要与文件路径（最保守）")
@@ -791,12 +785,11 @@ def main():
     ap.add_argument("--version", action="version", version=VERSION)
     args = ap.parse_args()
 
-    data_dir = resolve_data_dir(args.data_dir)
-    cfg = load_config(data_dir)
+    cfg = load_config()
     notes, warnings = [], []
 
     if args.init:
-        config_path = os.path.join(data_dir, "config.json")
+        config_path = paths.config_path()
         if os.path.isfile(config_path) and not args.force:
             print("配置已存在: %s\n如需覆盖请加 --force" % config_path)
             return
@@ -806,7 +799,7 @@ def main():
         fresh["author_names"] = identity["names"]
         fresh["_说明"] = "author_* 已从 git config 自动填入；公司邮箱请补进 author_emails"
         fresh["_roots_说明"] = "留空则自动使用各平台常见代码目录，也可写死自己的路径"
-        path = save_config(data_dir, fresh)
+        path = save_config(fresh)
         print("配置已写入: %s" % path)
         if identity["emails"]:
             print("已识别 git 身份: %s <%s>" % (", ".join(identity["names"]), identity["emails"][0]))
@@ -823,7 +816,7 @@ def main():
         return
 
     day, since, until = window_of(args.date, cfg.get("day_start_hour", 4))
-    repos, source = resolve_repos(cfg, data_dir, args.repo, args.rescan, notes)
+    repos, source = resolve_repos(cfg, args.repo, args.rescan, notes)
 
     if not repos:
         warnings.append("没有找到任何 git 仓库。用 --discover 看看能扫到哪些目录，"
@@ -842,6 +835,15 @@ def main():
             warnings.append(
                 "%s 的作者没匹配上你的配置，实际提交者: %s。请把对应姓名/邮箱加进 config.json"
                 % (info["name"], ", ".join(info["authors_seen_today"][:5])))
+
+    primary = None
+    if infos:
+        primary = sorted(infos, key=lambda i: (len(i.get("commits") or []), i["path"]),
+                         reverse=True)[0]["path"]
+    data_dir, data_dir_from = paths.describe(args.data_dir, primary)
+    if args.repo and len(args.repo) == 1:
+        data_dir, data_dir_from = paths.describe(args.data_dir, os.path.abspath(args.repo[0]))
+    notes.append("数据目录: %s (%s)" % (data_dir, data_dir_from))
 
     agg = aggregate(infos, cfg)
     redacted = sorted({p for i in infos for p in i.get("redacted_paths", [])})
@@ -884,12 +886,15 @@ def main():
                         % (code_chars, limit))
 
     if args.save:
-        raw_dir = os.path.join(data_dir, "raw")
-        os.makedirs(raw_dir, exist_ok=True)
-        out_path = os.path.join(raw_dir, "%s.json" % day.isoformat())
+        out_path = paths.evidence_path(data_dir, day.isoformat(), "code")
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
         with open(out_path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2)
         payload["saved_to"] = out_path
+        paths.ensure_readme(data_dir)
+        if not args.data_dir:
+            # 只有自动推导出来的位置才记住；--data-dir 是一次性覆盖，不该改默认值
+            paths.remember_data_dir(data_dir)
 
     try:
         sys.stdout.reconfigure(encoding="utf-8")

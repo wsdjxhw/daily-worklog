@@ -377,7 +377,7 @@ def group_files(files):
 
 
 def read_notes(data_dir, day):
-    path = os.path.join(data_dir, "raw", "%s.notes.txt" % day.isoformat())
+    path = collect.paths.notes_path(data_dir, day.isoformat())
     if not os.path.isfile(path):
         return []
     with open(path, encoding="utf-8") as fh:
@@ -385,8 +385,8 @@ def read_notes(data_dir, day):
 
 
 def append_note(data_dir, day, text):
-    os.makedirs(os.path.join(data_dir, "raw"), exist_ok=True)
-    path = os.path.join(data_dir, "raw", "%s.notes.txt" % day.isoformat())
+    path = collect.paths.notes_path(data_dir, day.isoformat())
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "a", encoding="utf-8") as fh:
         fh.write("%s %s\n" % (datetime.datetime.now().strftime("%H:%M"), text.strip()))
     return path
@@ -432,7 +432,7 @@ def main(argv=None):
     ap.add_argument("--date", default="today", help="today / yesterday / YYYY-MM-DD")
     ap.add_argument("--data-dir", help="数据目录")
     ap.add_argument("--summary", action="store_true", help="输出可读摘要")
-    ap.add_argument("--save", action="store_true", help="写入 raw/<date>.files.json")
+    ap.add_argument("--save", action="store_true", help="写入 <产物目录>/<日期>/办公证据.json")
     ap.add_argument("--list-dirs", action="store_true", help="只列出会被扫描的目录")
     ap.add_argument("--note", action="append", default=[], help="补记一条工作")
     ap.add_argument("--no-text", action="store_true", help="不解析文件内容，只留元数据")
@@ -493,12 +493,12 @@ def main(argv=None):
     }
 
     if args.save:
-        raw_dir = os.path.join(data_dir, "raw")
-        os.makedirs(raw_dir, exist_ok=True)
-        path = os.path.join(raw_dir, "%s.files.json" % day.isoformat())
+        path = collect.paths.evidence_path(data_dir, day.isoformat(), "office")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2)
         payload["saved_to"] = path
+        collect.paths.ensure_readme(data_dir)
 
     if args.summary:
         print(render_summary(payload))

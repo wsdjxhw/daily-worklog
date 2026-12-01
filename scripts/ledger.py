@@ -23,10 +23,12 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from collect import resolve_data_dir  # noqa: E402
+import paths  # noqa: E402
 
 
 def ledger_path(data_dir):
-    return os.path.join(data_dir, "ledger.jsonl")
+    """台账固定叫 台账.jsonl，放在产物目录顶层（不按天分）。"""
+    return paths.ledger_path(data_dir)
 
 
 def read_records(data_dir):

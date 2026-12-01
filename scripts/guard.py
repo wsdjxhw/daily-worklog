@@ -23,6 +23,8 @@ import os
 import re
 import sys
 
+import paths
+
 VERSION = "0.1.0"
 
 # 长串候选：包含 base64 / hex / 标识符会用到的字符
@@ -130,51 +132,34 @@ def load_allow(paths):
 
 
 def guess_evidence(report, data_dir):
-    """按报告文件名推断当天的证据。
+    """按报告所在的日期文件夹找当天证据。
 
-    代码模式写 raw/<date>.json，办公模式写 raw/<date>.files.json，
-    同一天可能两种都有，所以这里返回列表，比对时合并。
+    产物按天分目录：<产物目录>/2026-12-01/工作日报.md，同一天可能有
+    采集证据.json（代码）与办公证据.json（办公），两个都取，比对时合并。
     """
     if not data_dir:
         return []
-    raw_dir = os.path.join(data_dir, "raw")
-    if not os.path.isdir(raw_dir):
+    day = paths.day_of(report)
+    if not day:
         return []
-    name = os.path.splitext(os.path.basename(report))[0]
-    m = re.match(r"(\d{4}-\d{2}-\d{2})", name)
-    if m:
-        hits = sorted(os.path.join(raw_dir, f) for f in os.listdir(raw_dir)
-                      if f.startswith(m.group(1)) and f.endswith(".json"))
-        if hits:
-            return hits
-    files = sorted(os.path.join(raw_dir, f) for f in os.listdir(raw_dir)
-                   if f.endswith(".json"))
-    return files[-1:] if files else []
+    hits = []
+    for mode in ("code", "office"):
+        path = paths.evidence_path(data_dir, day, mode)
+        if os.path.isfile(path):
+            hits.append(path)
+    return hits
 
 
 def default_data_dir():
-    """和采集器保持同一套数据目录规则，避免两边算出不同路径"""
-    env = os.environ.get("DAILY_WORKLOG_HOME")
-    if env:
-        return os.path.abspath(os.path.expanduser(env))
-    home = os.path.expanduser("~")
-    workbuddy = os.path.join(home, ".workbuddy")
-    if os.path.isdir(workbuddy):
-        return os.path.join(workbuddy, "daily-worklog")
-    if sys.platform == "win32":
-        base = os.environ.get("APPDATA") or os.path.join(home, "AppData", "Roaming")
-    elif sys.platform == "darwin":
-        base = os.path.join(home, "Library", "Application Support")
-    else:
-        base = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
-    return os.path.join(base, "daily-worklog")
+    """和采集器同一套规则，见 paths.py（仓库同级 <repo>-worklog 优先）。"""
+    return paths.resolve_data_dir(None)
 
 
 def run(argv=None):
     ap = argparse.ArgumentParser(description="报告出口校验：拦截证据之外的长随机串")
     ap.add_argument("--report", required=True, help="待校验的报告文件")
-    ap.add_argument("--evidence", help="采集证据 JSON，默认按报告日期在 raw/ 里找")
-    ap.add_argument("--data-dir", help="数据目录，默认 $DAILY_WORKLOG_HOME 或平台目录")
+    ap.add_argument("--evidence", help="采集证据 JSON，默认按报告所在日期文件夹找")
+    ap.add_argument("--data-dir", help="产物目录，默认与仓库同级的 worklog/")
     ap.add_argument("--allow", action="append", default=[],
                     help="白名单文件，一行一个允许出现的串")
     ap.add_argument("--fix", action="store_true", help="输出 <报告>.guarded.md，把可疑串替换为 REDACTED")
@@ -189,7 +174,7 @@ def run(argv=None):
     with open(args.report, encoding="utf-8") as f:
         text = f.read()
 
-    data_dir = args.data_dir or default_data_dir()
+    data_dir = paths.resolve_data_dir(args.data_dir)
     if args.evidence:
         evidence_paths = [args.evidence]
     else:

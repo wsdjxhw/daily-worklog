@@ -39,6 +39,8 @@ import re
 import subprocess
 import sys
 
+import paths
+
 VERSION = "0.2.0"
 
 MAX_SYMBOLS_PER_COMMIT = 8       # 每个提交最多查几个符号的调用点
@@ -1191,47 +1193,40 @@ def questions_for(an):
 # ---------------------------------------------------------------- 主流程
 
 def default_data_dir():
-    env = os.environ.get("DAILY_WORKLOG_HOME")
-    if env:
-        return os.path.abspath(os.path.expanduser(env))
-    home = os.path.expanduser("~")
-    wb = os.path.join(home, ".workbuddy")
-    if os.path.isdir(wb):
-        return os.path.join(wb, "daily-worklog")
-    if sys.platform == "win32":
-        base = os.environ.get("APPDATA") or os.path.join(home, "AppData", "Roaming")
-    elif sys.platform == "darwin":
-        base = os.path.join(home, "Library", "Application Support")
-    else:
-        base = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
-    return os.path.join(base, "daily-worklog")
+    """和采集器同一套规则，见 paths.py（仓库同级 <repo>-worklog 优先）。"""
+    return paths.resolve_data_dir(None)
 
 
 def pick_evidence(data_dir, date_str):
-    raw = os.path.join(data_dir, "raw")
-    if not os.path.isdir(raw):
-        return None
+    """按日期文件夹找采集证据；没指定日期就取最新的那一天。"""
     if date_str:
-        cand = os.path.join(raw, date_str + ".json")
+        cand = paths.evidence_path(data_dir, date_str, "code")
         if os.path.isfile(cand):
             return cand
-    files = sorted(f for f in os.listdir(raw) if f.endswith(".json"))
-    return os.path.join(raw, files[-1]) if files else None
+    if not os.path.isdir(data_dir):
+        return None
+    for name in sorted(os.listdir(data_dir), reverse=True):
+        if not paths._looks_like_day(name):
+            continue
+        cand = paths.evidence_path(data_dir, name, "code")
+        if os.path.isfile(cand):
+            return cand
+    return None
 
 
 def main():
     ap = argparse.ArgumentParser(
         description="为每日 review 准备素材：主题归类、审查线索、覆盖范围、验证命令")
-    ap.add_argument("--evidence", help="采集证据 JSON，默认取 raw/ 里最新一份")
+    ap.add_argument("--evidence", help="采集证据 JSON，默认取 <产物目录> 里最新一天的采集证据.json")
     ap.add_argument("--date", help="指定日期 YYYY-MM-DD")
-    ap.add_argument("--data-dir", help="数据目录")
+    ap.add_argument("--data-dir", help="产物目录（默认与仓库同级的 worklog/）")
     ap.add_argument("--merge", action="store_true",
                     help="把分析结果写回证据 JSON（供 guard 校验与后续复用）")
     ap.add_argument("--summary", action="store_true", help="输出可读摘要")
     ap.add_argument("--json", action="store_true", help="输出 JSON")
     args = ap.parse_args()
 
-    data_dir = args.data_dir or default_data_dir()
+    data_dir = paths.resolve_data_dir(args.data_dir)
     ev_path = args.evidence or pick_evidence(data_dir, args.date)
     if not ev_path or not os.path.isfile(ev_path):
         print("找不到采集证据，请先运行 collect.py --save", file=sys.stderr)
