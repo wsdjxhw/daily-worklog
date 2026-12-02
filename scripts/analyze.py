@@ -1224,13 +1224,29 @@ def main():
                     help="把分析结果写回证据 JSON（供 guard 校验与后续复用）")
     ap.add_argument("--summary", action="store_true", help="输出可读摘要")
     ap.add_argument("--json", action="store_true", help="输出 JSON")
+    ap.add_argument("--digest", action="store_true",
+                    help="输出紧凑摘要（含已保存的 diff 行与全部报告所需字段），"
+                         "写报告时用它替代整读采集证据.json；"
+                         "单独使用（不带 --merge/--summary）时直接读已合并的证据文件，不重新分析")
     args = ap.parse_args()
+
+    # Windows 控制台默认 GBK，中文输出会变乱码；统一强制 UTF-8（与 collect.py/ledger.py 同款）
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except AttributeError:
+        pass
 
     data_dir = paths.resolve_data_dir(args.data_dir)
     ev_path = args.evidence or pick_evidence(data_dir, args.date)
     if not ev_path or not os.path.isfile(ev_path):
         print("找不到采集证据，请先运行 collect.py --save", file=sys.stderr)
         return 1
+
+    if args.digest and not args.merge and not args.summary:
+        with open(ev_path, encoding="utf-8") as f:
+            print(render_digest(json.load(f)))
+        return 0
+
     with open(ev_path, encoding="utf-8") as f:
         ev = json.load(f)
 
@@ -1300,6 +1316,15 @@ def main():
             json.dump(ev, f, ensure_ascii=False, indent=2)
         out["merged_into"] = ev_path
 
+    if args.digest:
+        # --merge 时 ev 已含本轮分析；否则重读文件里的既有分析（可能为空，render_digest 会标注）
+        if args.merge:
+            print(render_digest(ev))
+        else:
+            with open(ev_path, encoding="utf-8") as f:
+                print(render_digest(json.load(f)))
+        return 0
+
     if args.summary:
         print(render(out))
     else:
@@ -1335,6 +1360,135 @@ def summarize(out):
         "note": "signal 是审查线索，不是问题清单。"
                 "问题必须由审查者补上依据后自行判定，工具不做这个判断。",
     }
+
+
+def _dg_short(v, n=80):
+    """压成单行并截断，只用于 digest 展示，不改变证据本身"""
+    v = " ".join(str(v).split())
+    return v if len(v) <= n else v[:n - 1] + "…"
+
+
+def render_digest(ev):
+    """采集证据.json 的紧凑重排：一屏给出写报告所需的全部字段（含已保存的 diff 行），
+    供模型替代整读证据文件。内容全部来自证据本身，不新增信息、不重复样板字段。"""
+    L = []
+    totals = ev.get("totals") or {}
+    pv = ev.get("privacy") or {}
+    lim = (pv.get("limits") or {}).get("max_patch_chars")
+    ts = ev.get("tech_stack") or {}
+    mods = ev.get("modules") or []
+
+    for repo in ev.get("repos", []):
+        name = repo.get("name") or repo.get("path") or "?"
+        head = "== DIGEST %s" % name
+        if repo.get("branch"):
+            head += " (%s)" % repo["branch"]
+        head += " %s | %s commits | +%s/-%s | %s files(新增%s)" % (
+            ev.get("date"), totals.get("commits"), totals.get("insertions"),
+            totals.get("deletions"), totals.get("files"), totals.get("new_files"))
+        L.append(head)
+        if ts.get("languages"):
+            L.append("语言: " + " ".join("%s×%s" % (a, b) for a, b in ts["languages"]))
+        if mods:
+            L.append("模块: " + " ".join("%s×%s" % (a, b) for a, b in mods))
+        L.append("privacy: code_included=%s | omitted=%s | masked=%s | truncated=%s | chars=%s%s"
+                 % (pv.get("code_included"), pv.get("code_omitted_files") or [],
+                    pv.get("secret_masked_files") or [],
+                    pv.get("code_truncated_files") or [],
+                    pv.get("code_chars_total"), ("/%s" % lim) if lim else ""))
+        v = repo.get("verify") or {}
+        L.append("verify[%s]: %s" % (v.get("state"), _dg_short(v.get("note") or "", 120)))
+        if v.get("commands"):
+            L.append("verify_commands(建议,未运行): " + " / ".join(v["commands"]))
+        th = repo.get("themes") or []
+        if th:
+            L.append("themes(机械聚类): " + " | ".join(
+                "%s←%s" % (x.get("label"), ",".join(x.get("commits") or [])) for x in th))
+        unc = repo.get("uncommitted") or {}
+        if unc.get("files"):
+            today = [f["path"] for f in unc["files"] if f.get("modified_today")]
+            rest = [f["path"] for f in unc["files"] if not f.get("modified_today")]
+            L.append("工作区快照(≠今日产出): 共%d个, 今日改动=%d%s, 其余: %s" % (
+                len(unc["files"]), len(today),
+                (" -> " + " | ".join(today)) if today else "",
+                " | ".join(rest) or "无"))
+        if repo.get("unpushed"):
+            L.append("unpushed: " + ",".join(repo["unpushed"]))
+        for note in ev.get("notes") or []:
+            L.append("note: " + _dg_short(note, 120))
+        for w in ev.get("warnings") or []:
+            L.append("警告: " + _dg_short(w, 160))
+        if not any(c.get("analysis") for c in repo.get("commits", [])):
+            L.append("分析: 证据未合并（先跑 analyze.py --summary --merge），"
+                     "themes/signals/questions 暂缺")
+
+        for c in repo.get("commits", []):
+            an = c.get("analysis") or {}
+            L.append("")
+            L.append("[%s] %s %s" % (c.get("short"),
+                     (c.get("time") or "")[11:16], c.get("subject")))
+            ch = c.get("changes") or []
+            if ch:
+                L.append("  files: " + " | ".join(
+                    "%s %s +%s/-%s" % (x.get("status"), x.get("path"),
+                                       x.get("insertions"), x.get("deletions"))
+                    for x in ch))
+            kinds = an.get("change_kinds") or []
+            if kinds:
+                L.append("  kinds: " + ", ".join(
+                    x.get("kind") for x in kinds if x.get("kind")))
+            ns = an.get("new_symbols") or []
+            rs = an.get("removed_symbols") or []
+            if ns or rs:
+                sym = []
+                if ns:
+                    sym.append("+" + ",".join(s for s, _ in ns))
+                if rs:
+                    sym.append("-" + ",".join(s for s, _ in rs))
+                L.append("  symbols: " + " ".join(sym))
+            sc = an.get("signature_changes") or []
+            if sc:
+                L.append("  signature: " + " | ".join(
+                    _dg_short(json.dumps(x, ensure_ascii=False), 140) for x in sc))
+            hc = an.get("hunk_contexts") or {}
+            if hc:
+                parts = []
+                for k, ctx in hc.items():
+                    if isinstance(ctx, list):
+                        ctx = ctx[0] if ctx else ""
+                    parts.append("%s@%s" % (os.path.basename(k), _dg_short(ctx, 70)))
+                L.append("  contexts: " + " | ".join(parts))
+            imp = an.get("impact") or []
+            if imp:
+                L.append("  impact(引用关系,同名符号可能误报): " + " | ".join(
+                    "%s %srefs/%s文件未改/%stests" % (
+                        x.get("symbol"), x.get("refs_total"),
+                        x.get("ref_files_outside"), x.get("in_tests"))
+                    for x in imp))
+            for sg in an.get("signals") or []:
+                locs = ",".join(os.path.basename(l.get("file", "?"))
+                                for l in sg.get("locations") or [])
+                L.append("  signal[%s][%s] %s @%s" % (
+                    sg.get("priority"), sg.get("code"),
+                    _dg_short(sg.get("detail") or sg.get("title"), 110), locs))
+            for q in an.get("questions") or []:
+                L.append("  question: " + _dg_short(q, 200))
+            cov = an.get("coverage") or {}
+            if cov.get("truncated_files"):
+                L.append("  truncated: " + ",".join(cov["truncated_files"]))
+            al_total = sum(len(x.get("added_lines") or []) for x in ch)
+            if al_total:
+                L.append("  diff(%d行新增,采集时已脱敏限量):" % al_total)
+                for x in ch:
+                    for ln in x.get("added_lines") or []:
+                        L.append("   + " + ln)
+
+    if not ev.get("repos"):
+        L.append("(证据里没有仓库数据)")
+    L.append("")
+    L.append("-- digest 结束：以上即采集证据.json 的报告所需全集"
+             "（diff 行为采集时保存的上限内片段，截断文件已在 privacy.truncated 声明）。")
+    return "\n".join(L)
 
 
 PRIORITY_LABEL = {"high": "先看", "medium": "留意", "low": "低"}

@@ -176,10 +176,12 @@ worklog/                          ← 和仓库同级，不在仓库内部
 采集只说明「改了什么」，分析层给出「按什么顺序看、看哪里、看完能主张什么」。
 
 ```bash
-python "<skill_dir>/scripts/analyze.py" --summary --merge
+python "<skill_dir>/scripts/analyze.py" --merge --digest
 ```
 
 `--merge` 按 hash 写回当天日期文件夹的 `采集证据.json`，`guard.py` 因此能校验报告里引用的符号与命令是否真在证据里。
+
+`--digest` 在同一输出里给出写报告所需的紧凑全集（含已保存的 diff 行、主题、线索、覆盖盲区、privacy 声明），**用它替代整读 `采集证据.json`**——整读一次约 10k token，digest 约省一半以上。只有 digest 里的片段不够定位时，才按 `offset`/`limit` 分段读证据文件，或直接在仓库里定点 grep。之后想补看，单独跑 `--digest`（不带 `--merge`）会直接读已合并的证据文件，不重新分析、不碰 git。
 
 | 字段 | 含义 | 能支撑什么 |
 |---|---|---|
@@ -239,7 +241,7 @@ python "<skill_dir>/scripts/analyze.py" --summary --merge
 
 ## 第 2 步：证据分级（强制）
 
-拿到 JSON 后，先把每一条想写的话归类。**跨过这条线就是编造。**
+拿到 digest（或 JSON）后，先把每一条想写的话归类。**跨过这条线就是编造。**
 
 ### F 级：可以直接写进报告
 

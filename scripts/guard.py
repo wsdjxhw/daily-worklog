@@ -168,6 +168,12 @@ def run(argv=None):
     ap.add_argument("--quiet", action="store_true", help="只在失败时输出")
     args = ap.parse_args(argv)
 
+    # Windows 控制台默认 GBK，中文输出会变乱码；统一强制 UTF-8（与 collect.py/ledger.py 同款）
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except AttributeError:
+        pass
+
     if not os.path.isfile(args.report):
         sys.stderr.write("报告不存在: %s\n" % args.report)
         return 1
